@@ -41,16 +41,20 @@ def create_notebook():
     # Cell 1: Environment & Package Installations
     cells.append(md("""
 ### 1. Environment Setup & Dependency Installation
-We install Meta's official `sam2` repository directly with dependencies.
+We clone Meta's official `sam2` repository directly and install it in editable mode with dependencies.
 """))
     cells.append(code("""
 import os
 import sys
 
-# Install SAM 2 from official GitHub repository
-!pip install -q git+https://github.com/facebookresearch/sam2.git
+# Clone official SAM 2 repository if not already cloned
+if not os.path.exists("sam2"):
+    !git clone https://github.com/facebookresearch/sam2.git
+
+# Install sam2 and required computer vision dependencies
+!pip install -q -e ./sam2
 !pip install -q opencv-python matplotlib tqdm pandas pillow scipy
-print("Dependencies installed successfully!")
+print("SAM 2 repository and dependencies installed successfully!")
 """))
 
     # Cell 2: Imports & GPU Verification
@@ -92,7 +96,6 @@ os.makedirs("checkpoints", exist_ok=True)
 
 # Select SAM 2.1 model variant
 CHECKPOINT_NAME = "sam2.1_hiera_large.pt"
-CONFIG_NAME = "configs/sam2.1/sam2.1_hiera_l.yaml"
 CHECKPOINT_URL = f"https://dl.fbaipublicfiles.com/segment_anything_2/092824/{CHECKPOINT_NAME}"
 CHECKPOINT_PATH = os.path.join("checkpoints", CHECKPOINT_NAME)
 
@@ -104,33 +107,48 @@ else:
     print(f"Checkpoint already present at {CHECKPOINT_PATH}")
 """))
 
-    # Cell 4: Locate Dataset Images
+    # Cell 4: Locate Dataset Images (Robust Auto-Discovery)
     cells.append(md("""
-### 4. Dataset Discovery
-Locate all 160 images from the Roboflow dataset (`aryan3800/roboflowv3` on Kaggle or local `data/`).
+### 4. Robust Dataset Auto-Discovery
+Kaggle displays dataset titles in the web UI (e.g., `Roboflow(v3)`), but mounts them on the Linux filesystem using lowercase URL slugs (e.g., `/kaggle/input/roboflowv3`).
+To avoid `FileNotFoundError`, we dynamically inspect `/kaggle/input` and recursively search for all dataset images.
 """))
     cells.append(code("""
-# Check Kaggle input directory and fallback to local data
-KAGGLE_PATH = "/kaggle/input/roboflowv3"
-LOCAL_PATH = "data"
+import os
+import glob
 
-if os.path.exists(KAGGLE_PATH):
-    data_root = KAGGLE_PATH
-elif os.path.exists(LOCAL_PATH):
-    data_root = LOCAL_PATH
-else:
-    raise FileNotFoundError("Could not find dataset in /kaggle/input/roboflowv3 or ./data")
+print("Scanning for dataset images...")
 
-# Collect all image files
+# Inspect /kaggle/input if running on Kaggle
+if os.path.exists("/kaggle/input"):
+    print("Directories in /kaggle/input:", os.listdir("/kaggle/input"))
+
+search_roots = ["/kaggle/input", "data", "."]
 image_extensions = ("*.jpg", "*.jpeg", "*.png")
 image_paths = []
-for ext in image_extensions:
-    image_paths.extend(glob.glob(f"{data_root}/**/{ext}", recursive=True))
+
+for root in search_roots:
+    if os.path.exists(root):
+        for ext in image_extensions:
+            found = glob.glob(f"{root}/**/{ext}", recursive=True)
+            # Filter out non-dataset directories (e.g., checkpoints or venv)
+            valid = [
+                p for p in found 
+                if "checkpoints" not in p and "sam2" not in p.split(os.sep) and "venv" not in p
+            ]
+            image_paths.extend(valid)
 
 image_paths = sorted(list(set(image_paths)))
-print(f"Dataset root: {data_root}")
-print(f"Total images found: {len(image_paths)}")
-print(f"Sample paths: {image_paths[:3]}")
+print(f"Total dataset images found: {len(image_paths)}")
+
+if len(image_paths) == 0:
+    raise FileNotFoundError(
+        "Could not find any egg dataset images! Please check that the Roboflow dataset is attached in the right sidebar under 'Input'."
+    )
+
+print("First 3 sample image paths:")
+for p in image_paths[:3]:
+    print("  -", p)
 """))
 
     # Cell 5: Initialize SAM 2 Model
@@ -145,8 +163,24 @@ from sam2.build_sam import build_sam2
 from sam2.sam2_image_predictor import SAM2ImagePredictor
 from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
 
-print(f"Loading SAM 2 model ({CONFIG_NAME}) onto {device}...")
-sam2_model = build_sam2(CONFIG_NAME, CHECKPOINT_PATH, device=device)
+# Locate config file (in sam2/configs/sam2.1 or configs/sam2.1)
+potential_cfgs = [
+    "configs/sam2.1/sam2.1_hiera_l.yaml",
+    "sam2/configs/sam2.1/sam2.1_hiera_l.yaml",
+    "sam2/sam2/configs/sam2.1/sam2.1_hiera_l.yaml"
+]
+CONFIG_PATH = None
+for cfg in potential_cfgs:
+    if os.path.exists(cfg):
+        CONFIG_PATH = cfg
+        break
+
+if CONFIG_PATH is None:
+    CONFIG_PATH = "configs/sam2.1/sam2.1_hiera_l.yaml"
+
+print(f"Using config: {CONFIG_PATH}")
+print(f"Loading SAM 2 model onto {device}...")
+sam2_model = build_sam2(CONFIG_PATH, CHECKPOINT_PATH, device=device)
 
 # Initialize Image Predictor
 predictor = SAM2ImagePredictor(sam2_model)
@@ -173,9 +207,9 @@ print("SAM 2 Predictor and Automatic Mask Generator successfully initialized!")
 In raw images, `SAM2AutomaticMaskGenerator` may detect hands, fingers, shadows, or background elements.
 We formulate an **Egg Prior Score** combining:
 1. **Solidity ($S$)**: Ratio of contour area to convex hull area ($> 0.88$ for smooth ovoids).
-2. **Circularity / Compactness ($C$)**: $4\pi \cdot \text{Area} / \text{Perimeter}^2$ ($\sim 0.65 - 0.95$ for ovals).
-3. **Aspect Ratio ($AR$)**: Minor to major axis ratio of fitted ellipse ($1.05 \le AR \le 1.85$).
-4. **Area Ratio**: Egg area relative to full image ($0.03 \le \frac{A}{H \times W} \le 0.45$).
+2. **Circularity / Compactness ($C$)**: $4\pi \\cdot \\text{Area} / \\text{Perimeter}^2$ ($\sim 0.65 - 0.95$ for ovals).
+3. **Aspect Ratio ($AR$)**: Minor to major axis ratio of fitted ellipse ($1.05 \\le AR \\le 1.85$).
+4. **Area Ratio**: Egg area relative to full image ($0.03 \\le \\frac{A}{H \\times W} \\le 0.45$).
 5. **Centrality ($D$)**: Normalized distance of the centroid from the center of the image.
 6. **Luminance ($L$)**: Mean grayscale value inside the mask ($> 90$ for white/light-brown eggs).
 """))
@@ -273,7 +307,7 @@ We support two complementary approaches:
 2. **Prompted SAM 2 Predictor**: Computes a foreground center prompt (or bounding box) to guide SAM 2 directly.
 """))
     cells.append(code("""
-def segment_egg_sam2(image_path, predictor, mask_generator=None, use_amg=True):
+def segment_egg_sam2(image_path, predictor, mask_generator=None, use_amg=False):
     \"\"\"
     Segment egg in an image using SAM 2.
     \"\"\"
@@ -486,7 +520,7 @@ df = pd.read_csv(csv_output)
 
 # Extract core image identifier (e.g. not_damaged_25)
 def extract_base_id(fname):
-    match = re.search(r"not_damaged_(\d+)", fname)
+    match = re.search(r"not_damaged_(\\d+)", fname)
     return int(match.group(1)) if match else fname
 
 df["base_id"] = df["filename"].apply(extract_base_id)

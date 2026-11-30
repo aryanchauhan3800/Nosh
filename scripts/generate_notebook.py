@@ -435,6 +435,11 @@ def segment_egg_sam2_refined(image_path, predictor, mask_generator=None, use_amg
             best_meta["predicted_iou"] = iou_score
             best_meta["egg_score"] = float(composite)
 
+    if best_mask is None:
+        best_idx = int(np.argmax(scores))
+        best_mask = pred_masks[best_idx].astype(np.uint8) * 255
+        best_meta = {"area": int(np.sum(best_mask > 0)), "predicted_iou": float(scores[best_idx]), "egg_score": float(scores[best_idx])}
+
     return best_mask, best_meta, image_rgb
 
 print("Trial 3 (Refined Final) function ready!")
@@ -540,23 +545,53 @@ print("All 3 model predictions computed! Ready for separate comparisons below.")
 3. **Solidity² + Elliptical Aspect Ratio + IoU Prior**: Ranks whole smooth ovoid masks above fragmented specular highlights.
 """))
     cells.append(code("""
-fig, axes = plt.subplots(1, 3, figsize=(16, 5))
+def plot_pair_with_bitmasks(img_rgb, mask_a, overlay_a, title_a, color_a, mask_b, overlay_b, title_b, color_b, suptitle):
+    \"\"\"
+    Plots a 2x3 grid so every model explicitly shows:
+      Col 1: Real Input Image
+      Col 2: Binary Bit Mask (White=Egg, Black=Background)
+      Col 3: Overlay on Real Image
+    \"\"\"
+    fig, axes = plt.subplots(2, 3, figsize=(15, 9))
+    
+    # Row 1: Model A
+    axes[0, 0].imshow(img_rgb)
+    axes[0, 0].set_title(f"Real Image: {img_name}", fontsize=11, fontweight="bold")
+    axes[0, 0].axis("off")
+    
+    axes[0, 1].imshow(mask_a, cmap="gray", vmin=0, vmax=255)
+    axes[0, 1].set_title(f"Bit Mask: {title_a}", fontsize=10, color=color_a, fontweight="bold")
+    axes[0, 1].axis("off")
+    
+    axes[0, 2].imshow(overlay_a)
+    axes[0, 2].set_title(f"Real + Overlay: {title_a}", fontsize=10, color=color_a, fontweight="bold")
+    axes[0, 2].axis("off")
+    
+    # Row 2: Model B
+    axes[1, 0].imshow(img_rgb)
+    axes[1, 0].set_title(f"Real Image: {img_name}", fontsize=11, fontweight="bold")
+    axes[1, 0].axis("off")
+    
+    axes[1, 1].imshow(mask_b, cmap="gray", vmin=0, vmax=255)
+    axes[1, 1].set_title(f"Bit Mask: {title_b}", fontsize=10, color=color_b, fontweight="bold")
+    axes[1, 1].axis("off")
+    
+    axes[1, 2].imshow(overlay_b)
+    axes[1, 2].set_title(f"Real + Overlay: {title_b}", fontsize=10, color=color_b, fontweight="bold")
+    axes[1, 2].axis("off")
+    
+    plt.suptitle(suptitle, fontsize=14, fontweight="bold")
+    plt.tight_layout()
+    plt.show()
 
-axes[0].imshow(img_rgb)
-axes[0].set_title(f"Original Input: {img_name}\\n(Macro Close-Up Egg)", fontsize=11, fontweight="bold")
-axes[0].axis("off")
-
-axes[1].imshow(overlay_uncorrected)
-axes[1].set_title(f"Uncorrected SAM 2 (Trial 1)\\nArea: {area_uncorr:,} px | IoU: {iou_uncorr:.3f}\\n(FAILED: 50% Cap + 1-Pt Speckles)", fontsize=10, color="red", fontweight="bold")
-axes[1].axis("off")
-
-axes[2].imshow(overlay_corrected)
-axes[2].set_title(f"Corrected SAM 2 (Trial 3)\\nArea: {area_corr:,} px | IoU: {iou_corr:.3f}\\n(FIXED: 95% Cap + 5-Pt Anchor Grid)", fontsize=10, color="green", fontweight="bold")
-axes[2].axis("off")
-
-plt.suptitle("Comparison 1: Uncorrected SAM 2 vs. Corrected SAM 2", fontsize=13, fontweight="bold")
-plt.tight_layout()
-plt.show()
+plot_pair_with_bitmasks(
+    img_rgb,
+    mask_uncorrected, overlay_uncorrected,
+    f"Uncorrected SAM 2 (Area: {area_uncorr:,} px | IoU: {iou_uncorr:.3f})", "red",
+    mask_corrected, overlay_corrected,
+    f"Corrected SAM 2 (Area: {area_corr:,} px | IoU: {iou_corr:.3f})", "green",
+    "Comparison 1: Uncorrected SAM 2 vs. Corrected SAM 2 (Real -> Bit Mask -> Overlay)"
+)
 """))
 
     # Comparison 2: Uncorrected SAM 2 vs SAM 3
@@ -566,32 +601,32 @@ plt.show()
 - **SAM 3 (Promptable Concept Segmentation)**: Uses open-vocabulary text grounding (`prompt="egg"`), immediately recognizing the semantic egg concept across the macro shell without needing manual spatial clicks or area heuristics.
 """))
     cells.append(code("""
-fig, axes = plt.subplots(1, 3, figsize=(16, 5))
-
-axes[0].imshow(img_rgb)
-axes[0].set_title(f"Original Input: {img_name}\\n(Macro Close-Up Egg)", fontsize=11, fontweight="bold")
-axes[0].axis("off")
-
-axes[1].imshow(overlay_uncorrected)
-axes[1].set_title(f"Uncorrected SAM 2 (1-Pt Spatial)\\nArea: {area_uncorr:,} px | IoU: {iou_uncorr:.3f}\\n(FAILED: Ambiguous Specular Patch)", fontsize=10, color="red", fontweight="bold")
-axes[1].axis("off")
-
-axes[2].imshow(overlay_sam3)
-axes[2].set_title(f"{sam3_label}\\nArea: {area_sam3:,} px | IoU: {iou_sam3:.3f}\\n(SUCCESS: Semantic Text Grounding)", fontsize=10, color="blue", fontweight="bold")
-axes[2].axis("off")
-
-plt.suptitle("Comparison 2: Uncorrected SAM 2 vs. SAM 3", fontsize=13, fontweight="bold")
-plt.tight_layout()
-plt.show()
+plot_pair_with_bitmasks(
+    img_rgb,
+    mask_uncorrected, overlay_uncorrected,
+    f"Uncorrected SAM 2 (Area: {area_uncorr:,} px | IoU: {iou_uncorr:.3f})", "red",
+    mask_sam3, overlay_sam3,
+    f"{sam3_label} (Area: {area_sam3:,} px | IoU: {iou_sam3:.3f})", "blue",
+    "Comparison 2: Uncorrected SAM 2 vs. SAM 3 (Real -> Bit Mask -> Overlay)"
+)
 """))
 
     # Comparison 3: Corrected SAM 2 vs SAM 3
     cells.append(md("""
-### 9.3 Comparison 3: Corrected SAM 2 vs. SAM 3 (+ Pixel Agreement)
+### 9.3 Comparison 3: Corrected SAM 2 vs. SAM 3 (+ Real-Image Agreement Map)
 - After our geometric and spatial-prompt corrections, **Corrected SAM 2** matches **SAM 3**'s full-egg boundary coverage **without** requiring gated Hugging Face weights or a heavy open-vocabulary text encoder.
-- Below we visualize **Corrected SAM 2**, **SAM 3**, and their **Pixel Agreement / Difference Map** (`Green = Overlap`, `Red/Blue = Disagreement`).
+- Below we visualize **Real Image $\\to$ Bit Mask $\\to$ Overlay** for both **Corrected SAM 2** and **SAM 3**, plus a **Real-Image Agreement Overlay** (`Green = Exact Match`, `Red/Blue = Diff`) so the real egg remains clearly visible underneath.
 """))
     cells.append(code("""
+plot_pair_with_bitmasks(
+    img_rgb,
+    mask_corrected, overlay_corrected,
+    f"Corrected SAM 2 (Area: {area_corr:,} px | IoU: {iou_corr:.3f})", "green",
+    mask_sam3, overlay_sam3,
+    f"{sam3_label} (Area: {area_sam3:,} px | IoU: {iou_sam3:.3f})", "blue",
+    "Comparison 3: Corrected SAM 2 vs. SAM 3 (Real -> Bit Mask -> Overlay)"
+)
+
 # Compute agreement metrics between Corrected SAM 2 and SAM 3
 b_corr = mask_corrected > 0
 b_sam3 = mask_sam3 > 0
@@ -599,31 +634,33 @@ intersection = np.logical_and(b_corr, b_sam3)
 union = np.logical_or(b_corr, b_sam3)
 pair_iou = float(np.sum(intersection) / np.sum(union)) if np.sum(union) > 0 else 1.0
 
-# Create agreement visualization: Green = Both agree, Red = Only Corrected SAM 2, Blue = Only SAM 3
-agreement_vis = np.zeros_like(img_rgb)
-agreement_vis[intersection] = [0, 210, 90]
-agreement_vis[np.logical_and(b_corr, ~b_sam3)] = [255, 60, 60]
-agreement_vis[np.logical_and(~b_corr, b_sam3)] = [60, 140, 255]
+# Blend agreement colors directly onto the REAL image (never blacked out)
+agreement_overlay = img_rgb.copy()
+alpha_agr = 0.45
+for mask_region, col in [
+    (intersection, np.array([0, 210, 90])),
+    (np.logical_and(b_corr, ~b_sam3), np.array([255, 60, 60])),
+    (np.logical_and(~b_corr, b_sam3), np.array([60, 140, 255]))
+]:
+    if np.any(mask_region):
+        agreement_overlay[mask_region] = np.clip(
+            img_rgb[mask_region] * (1.0 - alpha_agr) + col * alpha_agr, 0, 255
+        ).astype(np.uint8)
 
-fig, axes = plt.subplots(1, 4, figsize=(20, 5))
-
+fig, axes = plt.subplots(1, 3, figsize=(16, 5))
 axes[0].imshow(img_rgb)
-axes[0].set_title(f"Original Input: {img_name}", fontsize=11, fontweight="bold")
+axes[0].set_title(f"Real Image: {img_name}", fontsize=11, fontweight="bold")
 axes[0].axis("off")
 
-axes[1].imshow(overlay_corrected)
-axes[1].set_title(f"Corrected SAM 2\\nArea: {area_corr:,} px | IoU: {iou_corr:.3f}", fontsize=10, color="green", fontweight="bold")
+axes[1].imshow(intersection.astype(np.uint8) * 255, cmap="gray", vmin=0, vmax=255)
+axes[1].set_title(f"Intersection Bit Mask\\nOverlap: {int(np.sum(intersection)):,} px", fontsize=11, fontweight="bold")
 axes[1].axis("off")
 
-axes[2].imshow(overlay_sam3)
-axes[2].set_title(f"{sam3_label}\\nArea: {area_sam3:,} px | IoU: {iou_sam3:.3f}", fontsize=10, color="blue", fontweight="bold")
+axes[2].imshow(agreement_overlay)
+axes[2].set_title(f"Agreement on Real Image\\nCross-Model IoU: {pair_iou:.4f} (Green = Match)", fontsize=11, color="green", fontweight="bold")
 axes[2].axis("off")
 
-axes[3].imshow(agreement_vis)
-axes[3].set_title(f"Mask Agreement Map\\nCross-Model IoU: {pair_iou:.4f}\\n(Green = Exact Match)", fontsize=10, fontweight="bold")
-axes[3].axis("off")
-
-plt.suptitle("Comparison 3: Corrected SAM 2 vs. SAM 3", fontsize=13, fontweight="bold")
+plt.suptitle("Cross-Model Pixel Agreement: Corrected SAM 2 vs. SAM 3", fontsize=13, fontweight="bold")
 plt.tight_layout()
 plt.show()
 

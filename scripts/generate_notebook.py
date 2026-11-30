@@ -55,14 +55,15 @@ if not os.path.exists("segment-anything-2") and not os.path.exists("sam2"):
 
 # Install only missing pure-Python dependencies (never overwrite numpy/pandas/torch/cv2 on Kaggle)
 missing_pkgs = []
-for mod, pkg in [("hydra", "hydra-core>=1.3.2"), ("iopath", "iopath>=0.1.10"), ("huggingface_hub", "huggingface_hub")]:
+for mod, pkg in [("hydra", "hydra-core"), ("iopath", "iopath"), ("huggingface_hub", "huggingface_hub")]:
     try:
         __import__(mod)
     except ImportError:
         missing_pkgs.append(pkg)
 
 if missing_pkgs:
-    !pip install -q {" ".join(missing_pkgs)}
+    pkgs_str = " ".join(missing_pkgs)
+    !pip install -q {pkgs_str}
 
 # Install SAM 2 with --no-deps to preserve Kaggle's NumPy/PyTorch ABI
 if os.path.exists("segment-anything-2"):
@@ -119,11 +120,12 @@ else:
 ### 3. Download SAM 2 Checkpoint
 """))
     cells.append(code("""
-os.makedirs("checkpoints", exist_ok=True)
+CKPT_DIR = "/tmp/checkpoints" if os.path.exists("/kaggle") else "checkpoints"
+os.makedirs(CKPT_DIR, exist_ok=True)
 
 CHECKPOINT_NAME = "sam2.1_hiera_large.pt"
 CHECKPOINT_URL = f"https://dl.fbaipublicfiles.com/segment_anything_2/092824/{CHECKPOINT_NAME}"
-CHECKPOINT_PATH = os.path.join("checkpoints", CHECKPOINT_NAME)
+CHECKPOINT_PATH = os.path.join(CKPT_DIR, CHECKPOINT_NAME)
 
 if not os.path.exists(CHECKPOINT_PATH):
     print(f"Downloading {CHECKPOINT_NAME} from Meta CDN...")

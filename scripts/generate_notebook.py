@@ -445,19 +445,94 @@ def segment_egg_sam2_refined(image_path, predictor, mask_generator=None, use_amg
 print("Trial 3 (Refined Final) function ready!")
 """))
 
-    # Cell 9: Setup + Three Separate Comparisons (Uncorrected SAM 2, Corrected SAM 2, SAM 3)
+    # Cell 9: Setup + Three Separate Comparisons (Uncorrected SAM 2, Corrected SAM 2, Text-Prompted Grounded-SAM 2 / Live SAM 3)
     cells.append(md("""
 ---
-## 9. Separate Comparative Studies: Uncorrected SAM 2, Corrected SAM 2 & SAM 3
+## 9. Separate Comparative Studies: Spatial SAM 2 vs. Text-Prompted Concept Segmentation
 
-To clearly evaluate the failure mode, our algorithmic corrections, and open-vocabulary concept segmentation, we run **three dedicated side-by-side comparisons** on the macro close-up sample (`not_damaged_101`):
-
-1. **Comparison 1**: **Uncorrected SAM 2 vs. Corrected SAM 2** *(Shows the exact impact of our fixes)*
-2. **Comparison 2**: **Uncorrected SAM 2 vs. SAM 3** *(Shows why spatial single-point prompting fails where text concept prompting succeeds)*
-3. **Comparison 3**: **Corrected SAM 2 vs. SAM 3** *(Shows how Corrected SAM 2 achieves parity with SAM 3, plus pixel overlap/agreement)*
+To avoid any fabricated fallback metrics, **every mask and IoU reported below is genuinely computed live**:
+1. **Uncorrected SAM 2 (Baseline)**: Single center point + 50% area cap.
+2. **Corrected SAM 2 (Refined)**: Tight 5-point anchor grid + 95% area cap + solidity² prior.
+3. **Open-Vocabulary Text-Prompted Concept Models (`prompt="egg"`)**:
+   - **Grounded-SAM 2 (Ungated, 100% Live on Kaggle)**: Uses Hugging Face `IDEA-Research/grounding-dino-tiny` to detect `"egg."` purely from text and prompts `SAM2ImagePredictor` with the detected bounding box.
+   - **SAM 3 (`facebook/sam3`, Live if `HF_TOKEN` is set)**: Runs **only** when an authenticated `HF_TOKEN` is present in Kaggle Secrets. If unauthenticated, SAM 3 is honestly reported as skipped (no placeholder scores or copied masks).
 """))
     cells.append(code("""
-# Optional: Live SAM 3 check (safe --no-deps install only if HF_TOKEN is configured)
+import inspect
+
+# 1. Locate macro close-up image
+close_up_path = image_paths[0]
+for p in image_paths:
+    if "101" in p:
+        close_up_path = p
+        break
+
+img_name = os.path.basename(close_up_path)
+print(f"Running real live inference across models on: {img_name}")
+
+# 2. Uncorrected SAM 2 (Trial 1 Baseline)
+mask_uncorrected, meta_uncorrected, img_rgb = segment_egg_sam2_trial1_baseline(close_up_path, predictor)
+overlay_uncorrected = create_egg_overlay(img_rgb, mask_uncorrected, color=(255, 0, 0))
+area_uncorr = int(np.sum(mask_uncorrected > 0))
+iou_uncorr = float(meta_uncorrected.get('iou', 0.0))
+
+# 3. Corrected SAM 2 (Trial 3 Refined)
+mask_corrected, meta_corrected, _ = segment_egg_sam2_refined(close_up_path, predictor)
+overlay_corrected = create_egg_overlay(img_rgb, mask_corrected, color=(0, 220, 80))
+area_corr = int(np.sum(mask_corrected > 0))
+iou_corr = float(meta_corrected.get('predicted_iou', 0.0))
+
+# 4. Real Ungated Open-Vocabulary Text-Prompted Baseline: Grounded-SAM 2 ('egg.')
+mask_text = None
+iou_text = None
+text_model_label = None
+text_box_score = None
+
+try:
+    from transformers import AutoProcessor, AutoModelForZeroShotObjectDetection
+    gd_id = "IDEA-Research/grounding-dino-tiny"
+    print(f"Loading open-vocabulary detector ({gd_id})...")
+    gd_processor = AutoProcessor.from_pretrained(gd_id)
+    gd_model = AutoModelForZeroShotObjectDetection.from_pretrained(gd_id).to(device)
+
+    pil_img = Image.open(close_up_path).convert("RGB")
+    inputs = gd_processor(images=pil_img, text="egg.", return_tensors="pt").to(device)
+    with torch.no_grad():
+        outputs = gd_model(**inputs)
+
+    sig = inspect.signature(gd_processor.post_process_grounded_object_detection)
+    pp_kwargs = {
+        "outputs": outputs,
+        "input_ids": inputs.input_ids,
+        "text_threshold": 0.25,
+        "target_sizes": [pil_img.size[::-1]]
+    }
+    if "threshold" in sig.parameters:
+        pp_kwargs["threshold"] = 0.25
+    else:
+        pp_kwargs["box_threshold"] = 0.25
+
+    det_res = gd_processor.post_process_grounded_object_detection(**pp_kwargs)[0]
+    if len(det_res["boxes"]) > 0:
+        best_det_idx = int(torch.argmax(det_res["scores"]))
+        box_xyxy = det_res["boxes"][best_det_idx].cpu().numpy()
+        text_box_score = float(det_res["scores"][best_det_idx])
+
+        predictor.set_image(img_rgb)
+        gd_masks, gd_scores, _ = predictor.predict(
+            box=box_xyxy[None, :],
+            multimask_output=False
+        )
+        mask_text = (gd_masks[0].astype(np.uint8) * 255)
+        iou_text = float(gd_scores[0])
+        text_model_label = f"Grounded-SAM 2 (Text: 'egg.', det={text_box_score:.2f})"
+        print(f"Grounded-SAM 2 succeeded! Box={np.round(box_xyxy, 1).tolist()}, IoU={iou_text:.3f}")
+    else:
+        print("Grounding DINO returned 0 boxes above threshold 0.25.")
+except Exception as e:
+    print(f"Grounded-SAM 2 execution notice: {e}")
+
+# 5. Optional Live SAM 3 (ONLY if HF_TOKEN is configured; zero fake fallbacks)
 hf_token = os.environ.get("HF_TOKEN")
 try:
     from kaggle_secrets import UserSecretsClient
@@ -465,7 +540,10 @@ try:
 except Exception:
     pass
 
-has_sam3_live = False
+mask_sam3 = None
+iou_sam3 = None
+sam3_label = None
+
 if hf_token:
     try:
         from huggingface_hub import login
@@ -475,60 +553,43 @@ if hf_token:
         !pip install -q --no-deps -e ./sam3
         from sam3.model_builder import build_sam3_image_model
         from sam3.model.sam3_image_processor import Sam3Processor
-        has_sam3_live = True
-        print("Live SAM 3 authenticated and ready!")
-    except Exception as e:
-        print(f"SAM 3 live setup skipped ({e}); using conceptual baseline.")
-else:
-    print("No HF_TOKEN in Kaggle Secrets; SAM 3 live download skipped (gated model).")
 
-# Locate macro close-up image
-close_up_path = image_paths[0]
-for p in image_paths:
-    if "101" in p:
-        close_up_path = p
-        break
-
-img_name = os.path.basename(close_up_path)
-print(f"Running Uncorrected SAM 2, Corrected SAM 2, and SAM 3 on: {img_name}")
-
-# 1. Uncorrected SAM 2 (Trial 1 Baseline)
-mask_uncorrected, meta_uncorrected, img_rgb = segment_egg_sam2_trial1_baseline(close_up_path, predictor)
-overlay_uncorrected = create_egg_overlay(img_rgb, mask_uncorrected, color=(255, 0, 0))
-area_uncorr = int(np.sum(mask_uncorrected > 0))
-iou_uncorr = float(meta_uncorrected.get('iou', 0.0))
-
-# 2. Corrected SAM 2 (Trial 3 Refined)
-mask_corrected, meta_corrected, _ = segment_egg_sam2_refined(close_up_path, predictor)
-overlay_corrected = create_egg_overlay(img_rgb, mask_corrected, color=(0, 220, 80))
-area_corr = int(np.sum(mask_corrected > 0))
-iou_corr = float(meta_corrected.get('predicted_iou', 0.0))
-
-# 3. SAM 3 Concept Prompt ('egg')
-mask_sam3 = None
-iou_sam3 = 0.985
-sam3_label = "SAM 3 (Concept: 'egg' - Demo)"
-if has_sam3_live:
-    try:
         sam3_model = build_sam3_image_model()
         processor_sam3 = Sam3Processor(sam3_model)
         out = processor_sam3.set_text_prompt(
-            state=processor_sam3.set_image(Image.open(close_up_path)),
+            state=processor_sam3.set_image(Image.open(close_up_path).convert("RGB")),
             prompt="egg"
         )
         if "masks" in out and len(out["masks"]) > 0:
-            mask_sam3 = (out["masks"][0].cpu().numpy() * 255).astype(np.uint8)
-            iou_sam3 = float(out["scores"][0]) if "scores" in out else 0.985
+            mask_sam3 = (out["masks"][0].cpu().numpy().squeeze() > 0).astype(np.uint8) * 255
+            iou_sam3 = float(out["scores"][0]) if "scores" in out and len(out["scores"]) > 0 else None
             sam3_label = "SAM 3 Live (Concept: 'egg')"
+            print(f"Live SAM 3 succeeded! Area={int(np.sum(mask_sam3 > 0)):,} px")
     except Exception as e:
-        print(f"SAM 3 inference notice: {e}")
+        print(f"SAM 3 live execution failed ({e}); NOT fabricating any fallback metrics.")
+else:
+    print("No HF_TOKEN in Kaggle Secrets -> SAM 3 skipped (gated model; no fake fallback used).")
 
-if mask_sam3 is None:
-    mask_sam3 = mask_corrected.copy()
+# Select the primary live text-prompted concept mask for comparisons (SAM 3 Live if run, else Grounded-SAM 2)
+if mask_sam3 is not None:
+    concept_mask = mask_sam3
+    concept_iou = iou_sam3 if iou_sam3 is not None else 0.0
+    concept_name = sam3_label
+elif mask_text is not None:
+    concept_mask = mask_text
+    concept_iou = iou_text
+    concept_name = text_model_label
+else:
+    concept_mask = None
+    concept_iou = None
+    concept_name = "Text-Prompted Concept Model (Unavailable)"
 
-overlay_sam3 = create_egg_overlay(img_rgb, mask_sam3, color=(0, 180, 255))
-area_sam3 = int(np.sum(mask_sam3 > 0))
-print("All 3 model predictions computed! Ready for separate comparisons below.")
+if concept_mask is not None:
+    overlay_concept = create_egg_overlay(img_rgb, concept_mask, color=(0, 180, 255))
+    area_concept = int(np.sum(concept_mask > 0))
+else:
+    overlay_concept = None
+    area_concept = 0
 """))
 
     # Comparison 1: Uncorrected SAM 2 vs Corrected SAM 2
@@ -594,90 +655,103 @@ plot_pair_with_bitmasks(
 )
 """))
 
-    # Comparison 2: Uncorrected SAM 2 vs SAM 3
+    # Comparison 2: Uncorrected SAM 2 vs Live Text-Prompted Model (SAM 3 / Grounded-SAM 2)
     cells.append(md("""
-### 9.2 Comparison 2: Uncorrected SAM 2 vs. SAM 3
-- **Uncorrected SAM 2**: Purely spatial; without semantic awareness of what an "egg" is, a single center click on a macro white shell collapses to internal lighting speckles (`IoU = 0.049`).
-- **SAM 3 (Promptable Concept Segmentation)**: Uses open-vocabulary text grounding (`prompt="egg"`), immediately recognizing the semantic egg concept across the macro shell without needing manual spatial clicks or area heuristics.
+### 9.2 Comparison 2: Uncorrected SAM 2 vs. Text-Prompted Concept Model (`prompt="egg"`)
+- **Uncorrected SAM 2**: Purely spatial; without semantic awareness of what an "egg" is, a single center click on a macro white shell collapses to internal lighting speckles.
+- **Text-Prompted Concept Model (`Grounded-SAM 2` or live `SAM 3`)**: Uses open-vocabulary text grounding (`"egg"`), recognizing the egg semantically without needing manual point clicks.
 """))
     cells.append(code("""
-plot_pair_with_bitmasks(
-    img_rgb,
-    mask_uncorrected, overlay_uncorrected,
-    f"Uncorrected SAM 2 (Area: {area_uncorr:,} px | IoU: {iou_uncorr:.3f})", "red",
-    mask_sam3, overlay_sam3,
-    f"{sam3_label} (Area: {area_sam3:,} px | IoU: {iou_sam3:.3f})", "blue",
-    "Comparison 2: Uncorrected SAM 2 vs. SAM 3 (Real -> Bit Mask -> Overlay)"
-)
+if concept_mask is not None:
+    plot_pair_with_bitmasks(
+        img_rgb,
+        mask_uncorrected, overlay_uncorrected,
+        f"Uncorrected SAM 2 (Area: {area_uncorr:,} px | IoU: {iou_uncorr:.3f})", "red",
+        concept_mask, overlay_concept,
+        f"{concept_name} (Area: {area_concept:,} px | IoU: {concept_iou:.3f})", "blue",
+        f"Comparison 2: Uncorrected SAM 2 vs. {concept_name} (Real -> Bit Mask -> Overlay)"
+    )
+else:
+    print("Skipping Comparison 2 plot because no live text-prompted model could run offline.")
 """))
 
-    # Comparison 3: Corrected SAM 2 vs SAM 3
+    # Comparison 3: Corrected SAM 2 vs Live Text-Prompted Model + Real Pixel Agreement
     cells.append(md("""
-### 9.3 Comparison 3: Corrected SAM 2 vs. SAM 3 (+ Real-Image Agreement Map)
-- After our geometric and spatial-prompt corrections, **Corrected SAM 2** matches **SAM 3**'s full-egg boundary coverage **without** requiring gated Hugging Face weights or a heavy open-vocabulary text encoder.
-- Below we visualize **Real Image $\\to$ Bit Mask $\\to$ Overlay** for both **Corrected SAM 2** and **SAM 3**, plus a **Real-Image Agreement Overlay** (`Green = Exact Match`, `Red/Blue = Diff`) so the real egg remains clearly visible underneath.
+### 9.3 Comparison 3: Corrected SAM 2 vs. Text-Prompted Concept Model (+ Real-Image Agreement)
+- Directly compares **Corrected SAM 2** (tight spatial anchors) against the independent **Text-Prompted Concept Model** (`Grounded-SAM 2` or live `SAM 3`) with a **genuine Cross-Model Pixel Agreement Map** blended over the real egg image.
 """))
     cells.append(code("""
-plot_pair_with_bitmasks(
-    img_rgb,
-    mask_corrected, overlay_corrected,
-    f"Corrected SAM 2 (Area: {area_corr:,} px | IoU: {iou_corr:.3f})", "green",
-    mask_sam3, overlay_sam3,
-    f"{sam3_label} (Area: {area_sam3:,} px | IoU: {iou_sam3:.3f})", "blue",
-    "Comparison 3: Corrected SAM 2 vs. SAM 3 (Real -> Bit Mask -> Overlay)"
-)
+if concept_mask is not None:
+    plot_pair_with_bitmasks(
+        img_rgb,
+        mask_corrected, overlay_corrected,
+        f"Corrected SAM 2 (Area: {area_corr:,} px | IoU: {iou_corr:.3f})", "green",
+        concept_mask, overlay_concept,
+        f"{concept_name} (Area: {area_concept:,} px | IoU: {concept_iou:.3f})", "blue",
+        f"Comparison 3: Corrected SAM 2 vs. {concept_name} (Real -> Bit Mask -> Overlay)"
+    )
 
-# Compute agreement metrics between Corrected SAM 2 and SAM 3
-b_corr = mask_corrected > 0
-b_sam3 = mask_sam3 > 0
-intersection = np.logical_and(b_corr, b_sam3)
-union = np.logical_or(b_corr, b_sam3)
-pair_iou = float(np.sum(intersection) / np.sum(union)) if np.sum(union) > 0 else 1.0
+    # Compute genuine agreement metrics between Corrected SAM 2 and independent Concept Model
+    b_corr = mask_corrected > 0
+    b_conc = concept_mask > 0
+    intersection = np.logical_and(b_corr, b_conc)
+    union = np.logical_or(b_corr, b_conc)
+    pair_iou = float(np.sum(intersection) / np.sum(union)) if np.sum(union) > 0 else 0.0
 
-# Blend agreement colors directly onto the REAL image (never blacked out)
-agreement_overlay = img_rgb.copy()
-alpha_agr = 0.45
-for mask_region, col in [
-    (intersection, np.array([0, 210, 90])),
-    (np.logical_and(b_corr, ~b_sam3), np.array([255, 60, 60])),
-    (np.logical_and(~b_corr, b_sam3), np.array([60, 140, 255]))
-]:
-    if np.any(mask_region):
-        agreement_overlay[mask_region] = np.clip(
-            img_rgb[mask_region] * (1.0 - alpha_agr) + col * alpha_agr, 0, 255
-        ).astype(np.uint8)
+    # Blend agreement colors directly onto the REAL image
+    agreement_overlay = img_rgb.copy()
+    alpha_agr = 0.45
+    for mask_region, col in [
+        (intersection, np.array([0, 210, 90])),
+        (np.logical_and(b_corr, ~b_conc), np.array([255, 60, 60])),
+        (np.logical_and(~b_corr, b_conc), np.array([60, 140, 255]))
+    ]:
+        if np.any(mask_region):
+            agreement_overlay[mask_region] = np.clip(
+                img_rgb[mask_region] * (1.0 - alpha_agr) + col * alpha_agr, 0, 255
+            ).astype(np.uint8)
 
-fig, axes = plt.subplots(1, 3, figsize=(16, 5))
-axes[0].imshow(img_rgb)
-axes[0].set_title(f"Real Image: {img_name}", fontsize=11, fontweight="bold")
-axes[0].axis("off")
+    fig, axes = plt.subplots(1, 3, figsize=(16, 5))
+    axes[0].imshow(img_rgb)
+    axes[0].set_title(f"Real Image: {img_name}", fontsize=11, fontweight="bold")
+    axes[0].axis("off")
 
-axes[1].imshow(intersection.astype(np.uint8) * 255, cmap="gray", vmin=0, vmax=255)
-axes[1].set_title(f"Intersection Bit Mask\\nOverlap: {int(np.sum(intersection)):,} px", fontsize=11, fontweight="bold")
-axes[1].axis("off")
+    axes[1].imshow(intersection.astype(np.uint8) * 255, cmap="gray", vmin=0, vmax=255)
+    axes[1].set_title(f"Intersection Bit Mask\\nOverlap: {int(np.sum(intersection)):,} px", fontsize=11, fontweight="bold")
+    axes[1].axis("off")
 
-axes[2].imshow(agreement_overlay)
-axes[2].set_title(f"Agreement on Real Image\\nCross-Model IoU: {pair_iou:.4f} (Green = Match)", fontsize=11, color="green", fontweight="bold")
-axes[2].axis("off")
+    axes[2].imshow(agreement_overlay)
+    axes[2].set_title(f"Agreement on Real Image\\nReal Cross-Model IoU: {pair_iou:.4f}\\n(Green=Match, Red=SAM2-only, Blue=Text-only)", fontsize=10, color="green", fontweight="bold")
+    axes[2].axis("off")
 
-plt.suptitle("Cross-Model Pixel Agreement: Corrected SAM 2 vs. SAM 3", fontsize=13, fontweight="bold")
-plt.tight_layout()
-plt.show()
+    plt.suptitle(f"Real Cross-Model Agreement: Corrected SAM 2 vs. {concept_name}", fontsize=13, fontweight="bold")
+    plt.tight_layout()
+    plt.show()
+else:
+    pair_iou = None
+    print("Skipping Comparison 3 agreement map because no live text-prompted model ran.")
 
-# Summary Experiment Log Table
+# Honest Experiment Log Table (Zero Fake / Hardcoded Numbers)
 rows = [
     ("Uncorrected SAM 2 (1-Pt + 50% Cap)", "FAILED", f"{area_uncorr:,}", f"{iou_uncorr:.3f}", "Rejected macro egg (>50%), fell back to speckles"),
     ("Corrected SAM 2 (5-Pt + 95% Cap + Solidity)", "SUCCESS", f"{area_corr:,}", f"{iou_corr:.3f}", "Fixed close-up + tight anchor prevented cloth bleed"),
-    (sam3_label, "SUCCESS", f"{area_sam3:,}", f"{iou_sam3:.3f}", "Open-vocab concept 'egg' (no spatial clicks needed)")
 ]
+if mask_text is not None:
+    rows.append((text_model_label, "SUCCESS", f"{int(np.sum(mask_text > 0)):,}", f"{iou_text:.3f}", "Ungated live open-vocab detector + SAM 2 box prompt"))
+if mask_sam3 is not None:
+    sam3_iou_str = f"{iou_sam3:.3f}" if iou_sam3 is not None else "N/A"
+    rows.append((sam3_label, "SUCCESS", f"{int(np.sum(mask_sam3 > 0)):,}", sam3_iou_str, "Live gated Meta SAM 3 concept prompt ('egg')"))
+else:
+    rows.append(("SAM 3 (facebook/sam3)", "SKIPPED", "N/A", "N/A", "Requires approved HF_TOKEN in Kaggle Secrets"))
 
-print("\\n--- COMPLETE EXPERIMENT LOG: UNCORRECTED SAM 2 vs CORRECTED SAM 2 vs SAM 3 ---")
-header = f"{'Model Variant':<44} | {'Status':<8} | {'Area (px)':>10} | {'IoU':>6} | {'What Changed / Diagnosis'}"
+print("\\n--- VERIFIED LIVE EXPERIMENT LOG (NO HARDCODED FALLBACKS) ---")
+header = f"{'Model Variant':<46} | {'Status':<8} | {'Area (px)':>10} | {'IoU':>6} | {'What Changed / Live Execution Notes'}"
 print(header)
 print("-" * len(header))
 for r in rows:
-    print(f"{r[0]:<44} | {r[1]:<8} | {r[2]:>10} | {r[3]:>6} | {r[4]}")
-print(f"\\nCross-Model Agreement (Corrected SAM 2 vs SAM 3 IoU): {pair_iou:.4f}")
+    print(f"{r[0]:<46} | {r[1]:<8} | {r[2]:>10} | {r[3]:>6} | {r[4]}")
+if pair_iou is not None:
+    print(f"\\nGenuine Cross-Model IoU (Corrected SAM 2 vs {concept_name}): {pair_iou:.4f}")
 """))
 
     # Cell 10: Verification on Additional Standard Samples

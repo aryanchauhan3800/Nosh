@@ -599,8 +599,11 @@ if hf_token:
             bpe_path=bpe_vocab if os.path.exists(bpe_vocab) else None,
             device=device,
         )
-        # Cast all checkpoint BFloat16 weights/buffers to Float32 for Tesla T4 compatibility
-        sam3_model = sam3_model.to(device=device, dtype=torch.float32).eval()
+        # Selectively cast BFloat16 params/buffers to Float32 (preserves complex64 RoPE buffers!)
+        sam3_model = sam3_model.to(device=device).eval()
+        for _t in list(sam3_model.parameters()) + list(sam3_model.buffers()):
+            if _t.dtype == torch.bfloat16:
+                _t.data = _t.data.to(torch.float32)
         processor_sam3 = Sam3Processor(sam3_model, device=device, confidence_threshold=0.25)
 
         pil_s3 = Image.open(close_up_path).convert("RGB")

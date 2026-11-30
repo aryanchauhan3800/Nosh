@@ -173,13 +173,13 @@ for p in image_paths[:3]:
     # Cell 5: Initialize SAM 2 Model
     cells.append(md("""
 ### 5. Initialize SAM 2 Model & Predictors
-Resolves the `sam2` package path and instantiates the image predictor and automatic mask generator.
+Hydra loads configuration relative to the `sam2` package (`configs/sam2.1/sam2.1_hiera_l.yaml`).
 """))
     cells.append(code("""
 import sys
 import os
 
-# Ensure Python resolves sam2 cleanly even if cloned in working directory
+# Point Python to package directories
 for path in [
     os.path.abspath("segment-anything-2"),
     os.path.abspath("sam2"),
@@ -197,25 +197,14 @@ from sam2.build_sam import build_sam2
 from sam2.sam2_image_predictor import SAM2ImagePredictor
 from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
 
-potential_cfgs = [
-    "configs/sam2.1/sam2.1_hiera_l.yaml",
-    "segment-anything-2/sam2/configs/sam2.1/sam2.1_hiera_l.yaml",
-    "sam2/configs/sam2.1/sam2.1_hiera_l.yaml",
-    "sam2/sam2/configs/sam2.1/sam2.1_hiera_l.yaml"
-]
-CONFIG_PATH = None
-for cfg in potential_cfgs:
-    if os.path.exists(cfg):
-        CONFIG_PATH = cfg
-        break
+# Hydra expects the relative package path
+CONFIG_NAME = "configs/sam2.1/sam2.1_hiera_l.yaml"
 
-if CONFIG_PATH is None:
-    CONFIG_PATH = "configs/sam2.1/sam2.1_hiera_l.yaml"
-
-print(f"Using config: {CONFIG_PATH}")
+print(f"Using Hydra config: {CONFIG_NAME}")
 print(f"Loading SAM 2 model onto {device}...")
-sam2_model = build_sam2(CONFIG_PATH, CHECKPOINT_PATH, device=device)
+sam2_model = build_sam2(CONFIG_NAME, CHECKPOINT_PATH, device=device)
 
+# Instantiate Predictor and Automatic Mask Generator
 predictor = SAM2ImagePredictor(sam2_model)
 mask_generator = SAM2AutomaticMaskGenerator(
     model=sam2_model,
@@ -229,7 +218,7 @@ mask_generator = SAM2AutomaticMaskGenerator(
     min_mask_region_area=600
 )
 
-print("SAM 2 Predictor successfully initialized!")
+print("SAM 2 Predictor and Automatic Mask Generator successfully initialized!")
 """))
 
     # Cell 6: Egg Candidate Scoring & Heuristic Filter

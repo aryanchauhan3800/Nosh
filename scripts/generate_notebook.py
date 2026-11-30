@@ -145,25 +145,43 @@ import glob
 
 print("Scanning for dataset images...")
 
+# Only scan dataset input directories (NEVER scan /kaggle/working '.' where outputs & repos live)
 if os.path.exists("/kaggle/input"):
     print("Directories in /kaggle/input:", os.listdir("/kaggle/input"))
+    search_roots = ["/kaggle/input"]
+elif os.path.exists("data"):
+    search_roots = ["data"]
+else:
+    search_roots = []
 
-search_roots = ["/kaggle/input", "data", "."]
 image_extensions = ("*.jpg", "*.jpeg", "*.png")
-image_paths = []
+raw_paths = []
 
 for root in search_roots:
-    if os.path.exists(root):
-        for ext in image_extensions:
-            found = glob.glob(f"{root}/**/{ext}", recursive=True)
-            valid = [
-                p for p in found 
-                if "checkpoints" not in p and "sam2" not in p.split(os.sep) and "sam3" not in p.split(os.sep) and "venv" not in p and "segment-anything-2" not in p.split(os.sep) and "segment-anything-3" not in p.split(os.sep)
-            ]
-            image_paths.extend(valid)
+    for ext in image_extensions:
+        raw_paths.extend(glob.glob(f"{root}/**/{ext}", recursive=True))
 
-image_paths = sorted(list(set(image_paths)))
-print(f"Total dataset images found: {len(image_paths)}")
+# Deduplicate by resolved path AND filename, and exclude any non-dataset artifacts
+seen_real = set()
+seen_names = set()
+image_paths = []
+
+for p in sorted(raw_paths):
+    real_p = os.path.realpath(p)
+    fname = os.path.basename(p)
+    if (
+        real_p in seen_real
+        or fname in seen_names
+        or "sam2_results" in p
+        or "_mask." in fname
+        or "_overlay." in fname
+    ):
+        continue
+    seen_real.add(real_p)
+    seen_names.add(fname)
+    image_paths.append(p)
+
+print(f"Total unique dataset images found: {len(image_paths)}")
 
 if len(image_paths) == 0:
     raise FileNotFoundError("Could not find any egg dataset images! Please attach Roboflow dataset.")

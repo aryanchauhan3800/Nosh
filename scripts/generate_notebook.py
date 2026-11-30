@@ -595,17 +595,44 @@ if hf_token:
         from sam3.model.sam3_image_processor import Sam3Processor
 
         bpe_vocab = os.path.join(s3_pkg_root, "sam3", "assets", "bpe_simple_vocab_16e6.txt.gz")
-        sam3_model = build_sam3_image_model(bpe_path=bpe_vocab if os.path.exists(bpe_vocab) else None)
-        processor_sam3 = Sam3Processor(sam3_model)
-        out = processor_sam3.set_text_prompt(
-            state=processor_sam3.set_image(Image.open(close_up_path).convert("RGB")),
-            prompt="egg"
+        sam3_model = build_sam3_image_model(
+            bpe_path=bpe_vocab if os.path.exists(bpe_vocab) else None,
+            device=device,
         )
+        # Cast all checkpoint BFloat16 weights/buffers to Float32 for Tesla T4 compatibility
+        sam3_model = sam3_model.to(device=device, dtype=torch.float32).eval()
+        processor_sam3 = Sam3Processor(sam3_model, device=device, confidence_threshold=0.25)
+
+        pil_s3 = Image.open(close_up_path).convert("RGB")
+        with torch.inference_mode():
+            try:
+                s3_state = processor_sam3.set_image(pil_s3)
+                out = processor_sam3.set_text_prompt(state=s3_state, prompt="egg")
+            except RuntimeError as dtype_err:
+                if "dtype" in str(dtype_err).lower() and device == "cuda":
+                    with torch.autocast("cuda", dtype=torch.bfloat16):
+                        s3_state = processor_sam3.set_image(pil_s3)
+                        out = processor_sam3.set_text_prompt(state=s3_state, prompt="egg")
+                else:
+                    raise
+
         if "masks" in out and len(out["masks"]) > 0:
-            mask_sam3 = (out["masks"][0].cpu().numpy().squeeze() > 0).astype(np.uint8) * 255
-            iou_sam3 = float(out["scores"][0]) if "scores" in out and len(out["scores"]) > 0 else None
+            if "scores" in out and len(out["scores"]) > 0:
+                best_s3_idx = int(torch.argmax(out["scores"]))
+                iou_sam3 = float(out["scores"][best_s3_idx].detach().cpu())
+            else:
+                best_s3_idx = 0
+                iou_sam3 = None
+            mask_sam3 = (out["masks"][best_s3_idx].detach().cpu().numpy().squeeze() > 0).astype(np.uint8) * 255
             sam3_label = "SAM 3 Live (Concept: 'egg')"
-            print(f"Live SAM 3 succeeded! Area={int(np.sum(mask_sam3 > 0)):,} px")
+            print(f"Live SAM 3 succeeded! Area={int(np.sum(mask_sam3 > 0)):,} px, Score={iou_sam3}")
+        else:
+            print("Live SAM 3 returned 0 masks above confidence_threshold=0.25.")
+
+        # Free SAM 3 VRAM before full dataset batch inference
+        del sam3_model, processor_sam3
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
     except Exception as e:
         print(f"SAM 3 live execution failed ({e}); NOT fabricating any fallback metrics.")
 else:

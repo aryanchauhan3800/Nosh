@@ -158,7 +158,7 @@ for root in search_roots:
             found = glob.glob(f"{root}/**/{ext}", recursive=True)
             valid = [
                 p for p in found 
-                if "checkpoints" not in p and "sam2" not in p.split(os.sep) and "sam3" not in p.split(os.sep) and "venv" not in p and "segment-anything-2" not in p.split(os.sep)
+                if "checkpoints" not in p and "sam2" not in p.split(os.sep) and "sam3" not in p.split(os.sep) and "venv" not in p and "segment-anything-2" not in p.split(os.sep) and "segment-anything-3" not in p.split(os.sep)
             ]
             image_paths.extend(valid)
 
@@ -550,13 +550,34 @@ if hf_token:
     try:
         from huggingface_hub import login
         login(token=hf_token)
-        if not os.path.exists("sam3"):
-            !git clone -q https://github.com/facebookresearch/sam3.git
-        !pip install -q --no-deps -e ./sam3
+
+        # Install missing pure-Python SAM 3 deps without touching NumPy/PyTorch
+        sam3_missing = []
+        for mod, pkg in [("ftfy", "ftfy"), ("regex", "regex"), ("einops", "einops")]:
+            try:
+                __import__(mod)
+            except ImportError:
+                sam3_missing.append(pkg)
+        if sam3_missing:
+            pkgs_s3 = " ".join(sam3_missing)
+            !pip install -q {pkgs_s3}
+
+        # Clone into segment-anything-3 to avoid shadowing 'sam3' package
+        if not os.path.exists("segment-anything-3"):
+            !git clone -q https://github.com/facebookresearch/sam3.git segment-anything-3
+        !pip install -q --no-deps -e ./segment-anything-3
+
+        s3_pkg_root = os.path.abspath("segment-anything-3")
+        if s3_pkg_root not in sys.path:
+            sys.path.insert(0, s3_pkg_root)
+        if "sam3" in sys.modules:
+            del sys.modules["sam3"]
+
         from sam3.model_builder import build_sam3_image_model
         from sam3.model.sam3_image_processor import Sam3Processor
 
-        sam3_model = build_sam3_image_model()
+        bpe_vocab = os.path.join(s3_pkg_root, "sam3", "assets", "bpe_simple_vocab_16e6.txt.gz")
+        sam3_model = build_sam3_image_model(bpe_path=bpe_vocab if os.path.exists(bpe_vocab) else None)
         processor_sam3 = Sam3Processor(sam3_model)
         out = processor_sam3.set_text_prompt(
             state=processor_sam3.set_image(Image.open(close_up_path).convert("RGB")),

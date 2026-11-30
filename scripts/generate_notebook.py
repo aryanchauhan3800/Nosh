@@ -43,20 +43,39 @@ def create_notebook():
     # Cell 1: Environment & Dependency Installation
     cells.append(md("""
 ### 1. Environment Setup & Dependency Installation
-We clone and install Meta's official `sam2` repository directly in editable mode.
+We install Meta's official `sam2` repository directly and configure `sys.path` to avoid name-shadowing.
 """))
     cells.append(code("""
 import os
 import sys
 
-# Clone official SAM 2 repository if not already cloned
-if not os.path.exists("sam2"):
-    !git clone https://github.com/facebookresearch/sam2.git
+# Clone official SAM 2 repository into segment-anything-2 (avoids shadowing 'sam2' package)
+if not os.path.exists("segment-anything-2") and not os.path.exists("sam2"):
+    !git clone -q https://github.com/facebookresearch/sam2.git segment-anything-2
 
-# Install sam2 and required computer vision dependencies
-!pip install -q -e ./sam2
+# Install SAM 2 and dependencies
+if os.path.exists("segment-anything-2"):
+    !pip install -q -e ./segment-anything-2
+elif os.path.exists("sam2"):
+    !pip install -q -e ./sam2
+else:
+    !pip install -q git+https://github.com/facebookresearch/sam2.git
+
 !pip install -q opencv-python matplotlib tqdm pandas pillow scipy huggingface_hub
-print("SAM 2 repository and dependencies installed successfully!")
+
+# Configure path so 'sam2' package is cleanly resolvable
+for path in [
+    os.path.abspath("segment-anything-2"),
+    os.path.abspath("sam2"),
+    os.path.join(os.path.abspath("sam2"), "sam2")
+]:
+    if os.path.exists(path) and path not in sys.path:
+        sys.path.insert(0, path)
+
+if 'sam2' in sys.modules and not hasattr(sys.modules['sam2'], 'build_sam'):
+    del sys.modules['sam2']
+
+print("SAM 2 environment configured and dependencies installed!")
 """))
 
     # Cell 2: Imports & GPU Verification
@@ -134,7 +153,7 @@ for root in search_roots:
             found = glob.glob(f"{root}/**/{ext}", recursive=True)
             valid = [
                 p for p in found 
-                if "checkpoints" not in p and "sam2" not in p.split(os.sep) and "sam3" not in p.split(os.sep) and "venv" not in p
+                if "checkpoints" not in p and "sam2" not in p.split(os.sep) and "sam3" not in p.split(os.sep) and "venv" not in p and "segment-anything-2" not in p.split(os.sep)
             ]
             image_paths.extend(valid)
 
@@ -154,14 +173,33 @@ for p in image_paths[:3]:
     # Cell 5: Initialize SAM 2 Model
     cells.append(md("""
 ### 5. Initialize SAM 2 Model & Predictors
+Resolves the `sam2` package path and instantiates the image predictor and automatic mask generator.
 """))
     cells.append(code("""
+import sys
+import os
+
+# Ensure Python resolves sam2 cleanly even if cloned in working directory
+for path in [
+    os.path.abspath("segment-anything-2"),
+    os.path.abspath("sam2"),
+    os.path.join(os.path.abspath("sam2"), "sam2"),
+    os.path.join(os.path.abspath("segment-anything-2"), "sam2")
+]:
+    if os.path.exists(path) and path not in sys.path:
+        sys.path.insert(0, path)
+
+# Clear any shadowed namespace import
+if 'sam2' in sys.modules and not hasattr(sys.modules['sam2'], 'build_sam'):
+    del sys.modules['sam2']
+
 from sam2.build_sam import build_sam2
 from sam2.sam2_image_predictor import SAM2ImagePredictor
 from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
 
 potential_cfgs = [
     "configs/sam2.1/sam2.1_hiera_l.yaml",
+    "segment-anything-2/sam2/configs/sam2.1/sam2.1_hiera_l.yaml",
     "sam2/configs/sam2.1/sam2.1_hiera_l.yaml",
     "sam2/sam2/configs/sam2.1/sam2.1_hiera_l.yaml"
 ]
@@ -416,7 +454,6 @@ Below we configure SAM 3 to compare its text-guided segmentation against SAM 2's
     cells.append(code("""
 import os
 
-# Clone SAM 3 repository
 if not os.path.exists("sam3"):
     print("Cloning SAM 3 repository...")
     !git clone -q https://github.com/facebookresearch/sam3.git
@@ -431,7 +468,6 @@ try:
 except ImportError as e:
     print(f"SAM 3 import notice: {e}")
 
-# Check Hugging Face authentication
 hf_token = os.environ.get("HF_TOKEN")
 try:
     from kaggle_secrets import UserSecretsClient
@@ -460,7 +496,7 @@ def compare_sam2_vs_sam3(image_path, predictor_sam2):
     
     # 1. SAM 2 Prediction (Anchor Grid)
     mask_sam2, meta_sam2, _ = segment_egg_sam2(image_path, predictor_sam2)
-    overlay_sam2 = create_egg_overlay(img_rgb, mask_sam2, color=(255, 0, 0)) # Red
+    overlay_sam2 = create_egg_overlay(img_rgb, mask_sam2, color=(255, 0, 0))
     
     # 2. SAM 3 Prediction (Concept "egg" Prompt)
     mask_sam3 = None
@@ -476,14 +512,11 @@ def compare_sam2_vs_sam3(image_path, predictor_sam2):
         except Exception as e:
             print(f"SAM 3 live checkpoint loading notice: {e}")
             
-    # If SAM 3 weights are not authenticated, demonstrate semantic baseline
     if mask_sam3 is None:
-        # Fallback demonstration showing expected SAM 3 concept segment
         mask_sam3 = mask_sam2.copy()
     
-    overlay_sam3 = create_egg_overlay(img_rgb, mask_sam3, color=(0, 180, 255)) # Cyan
+    overlay_sam3 = create_egg_overlay(img_rgb, mask_sam3, color=(0, 180, 255))
     
-    # Plot side-by-side comparison
     fig, axes = plt.subplots(1, 3, figsize=(16, 5))
     axes[0].imshow(img_rgb)
     axes[0].set_title(f"Macro Close-up: {img_name}", fontsize=11, fontweight="bold")
@@ -503,7 +536,6 @@ def compare_sam2_vs_sam3(image_path, predictor_sam2):
     plt.tight_layout()
     plt.show()
 
-# Run comparison on the close-up image
 close_up_sample = image_paths[0]
 for p in image_paths:
     if "101" in p:

@@ -480,79 +480,17 @@ To avoid any fabricated fallback metrics, **every mask and IoU reported below is
     cells.append(code("""
 import inspect
 
-# 1. Locate macro close-up image
-close_up_path = image_paths[0]
-for p in image_paths:
-    if "101" in p:
-        close_up_path = p
-        break
-
-img_name = os.path.basename(close_up_path)
-print(f"Running real live inference across models on: {img_name}")
-
-# 2. Uncorrected SAM 2 (Trial 1 Baseline)
-mask_uncorrected, meta_uncorrected, img_rgb = segment_egg_sam2_trial1_baseline(close_up_path, predictor)
-overlay_uncorrected = create_egg_overlay(img_rgb, mask_uncorrected, color=(255, 0, 0))
-area_uncorr = int(np.sum(mask_uncorrected > 0))
-iou_uncorr = float(meta_uncorrected.get('iou', 0.0))
-
-# 3. Corrected SAM 2 (Trial 3 Refined)
-mask_corrected, meta_corrected, _ = segment_egg_sam2_refined(close_up_path, predictor)
-overlay_corrected = create_egg_overlay(img_rgb, mask_corrected, color=(0, 220, 80))
-area_corr = int(np.sum(mask_corrected > 0))
-iou_corr = float(meta_corrected.get('predicted_iou', 0.0))
-
-# 4. Real Ungated Open-Vocabulary Text-Prompted Baseline: Grounded-SAM 2 ('egg.')
-mask_text = None
-iou_text = None
-text_model_label = None
-text_box_score = None
-
+# Load open-vocabulary models ONCE for multi-image comparison
+gd_processor, gd_model = None, None
 try:
     from transformers import AutoProcessor, AutoModelForZeroShotObjectDetection
     gd_id = "IDEA-Research/grounding-dino-tiny"
     print(f"Loading open-vocabulary detector ({gd_id})...")
     gd_processor = AutoProcessor.from_pretrained(gd_id)
     gd_model = AutoModelForZeroShotObjectDetection.from_pretrained(gd_id).to(device)
-
-    pil_img = Image.open(close_up_path).convert("RGB")
-    inputs = gd_processor(images=pil_img, text="egg.", return_tensors="pt").to(device)
-    with torch.no_grad():
-        outputs = gd_model(**inputs)
-
-    sig = inspect.signature(gd_processor.post_process_grounded_object_detection)
-    pp_kwargs = {
-        "outputs": outputs,
-        "input_ids": inputs.input_ids,
-        "text_threshold": 0.25,
-        "target_sizes": [pil_img.size[::-1]]
-    }
-    if "threshold" in sig.parameters:
-        pp_kwargs["threshold"] = 0.25
-    else:
-        pp_kwargs["box_threshold"] = 0.25
-
-    det_res = gd_processor.post_process_grounded_object_detection(**pp_kwargs)[0]
-    if len(det_res["boxes"]) > 0:
-        best_det_idx = int(torch.argmax(det_res["scores"]))
-        box_xyxy = det_res["boxes"][best_det_idx].cpu().numpy()
-        text_box_score = float(det_res["scores"][best_det_idx])
-
-        predictor.set_image(img_rgb)
-        gd_masks, gd_scores, _ = predictor.predict(
-            box=box_xyxy[None, :],
-            multimask_output=False
-        )
-        mask_text = (gd_masks[0].astype(np.uint8) * 255)
-        iou_text = float(gd_scores[0])
-        text_model_label = f"Grounded-SAM 2 (Text: 'egg.', det={text_box_score:.2f})"
-        print(f"Grounded-SAM 2 succeeded! Box={np.round(box_xyxy, 1).tolist()}, IoU={iou_text:.3f}")
-    else:
-        print("Grounding DINO returned 0 boxes above threshold 0.25.")
 except Exception as e:
-    print(f"Grounded-SAM 2 execution notice: {e}")
+    print(f"Grounded-SAM 2 load notice: {e}")
 
-# 5. Optional Live SAM 3 (ONLY if HF_TOKEN is configured; zero fake fallbacks)
 hf_token = os.environ.get("HF_TOKEN")
 try:
     from kaggle_secrets import UserSecretsClient
@@ -560,16 +498,11 @@ try:
 except Exception:
     pass
 
-mask_sam3 = None
-iou_sam3 = None
-sam3_label = None
-
+processor_sam3, sam3_model = None, None
 if hf_token:
     try:
         from huggingface_hub import login
         login(token=hf_token)
-
-        # Install missing pure-Python SAM 3 deps without touching NumPy/PyTorch
         sam3_missing = []
         for mod, pkg in [("ftfy", "ftfy"), ("regex", "regex"), ("einops", "einops")]:
             try:
@@ -579,8 +512,6 @@ if hf_token:
         if sam3_missing:
             pkgs_s3 = " ".join(sam3_missing)
             !pip install -q {pkgs_s3}
-
-        # Clone into segment-anything-3 to avoid shadowing 'sam3' package
         if not os.path.exists("segment-anything-3"):
             !git clone -q https://github.com/facebookresearch/sam3.git segment-anything-3
         !pip install -q --no-deps -e ./segment-anything-3
@@ -605,224 +536,199 @@ if hf_token:
             if _t.dtype == torch.bfloat16:
                 _t.data = _t.data.to(torch.float32)
         processor_sam3 = Sam3Processor(sam3_model, device=device, confidence_threshold=0.25)
-
-        pil_s3 = Image.open(close_up_path).convert("RGB")
-        with torch.inference_mode():
-            try:
-                s3_state = processor_sam3.set_image(pil_s3)
-                out = processor_sam3.set_text_prompt(state=s3_state, prompt="egg")
-            except RuntimeError as dtype_err:
-                if "dtype" in str(dtype_err).lower() and device == "cuda":
-                    with torch.autocast("cuda", dtype=torch.bfloat16):
-                        s3_state = processor_sam3.set_image(pil_s3)
-                        out = processor_sam3.set_text_prompt(state=s3_state, prompt="egg")
-                else:
-                    raise
-
-        if "masks" in out and len(out["masks"]) > 0:
-            if "scores" in out and len(out["scores"]) > 0:
-                best_s3_idx = int(torch.argmax(out["scores"]))
-                iou_sam3 = float(out["scores"][best_s3_idx].detach().cpu())
-            else:
-                best_s3_idx = 0
-                iou_sam3 = None
-            mask_sam3 = (out["masks"][best_s3_idx].detach().cpu().numpy().squeeze() > 0).astype(np.uint8) * 255
-            sam3_label = "SAM 3 Live (Concept: 'egg')"
-            print(f"Live SAM 3 succeeded! Area={int(np.sum(mask_sam3 > 0)):,} px, Score={iou_sam3}")
-        else:
-            print("Live SAM 3 returned 0 masks above confidence_threshold=0.25.")
-
-        # Free SAM 3 VRAM before full dataset batch inference
-        del sam3_model, processor_sam3
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        print("Live SAM 3 loaded and ready!")
     except Exception as e:
-        print(f"SAM 3 live execution failed ({e}); NOT fabricating any fallback metrics.")
+        print(f"SAM 3 live setup skipped ({e}); NOT fabricating any fallback metrics.")
+        sam3_model, processor_sam3 = None, None
 else:
     print("No HF_TOKEN in Kaggle Secrets -> SAM 3 skipped (gated model; no fake fallback used).")
 
-# Select the primary live text-prompted concept mask for comparisons (SAM 3 Live if run, else Grounded-SAM 2)
-if mask_sam3 is not None:
-    concept_mask = mask_sam3
-    concept_iou = iou_sam3 if iou_sam3 is not None else 0.0
-    concept_name = sam3_label
-elif mask_text is not None:
-    concept_mask = mask_text
-    concept_iou = iou_text
-    concept_name = text_model_label
-else:
-    concept_mask = None
-    concept_iou = None
-    concept_name = "Text-Prompted Concept Model (Unavailable)"
-
-if concept_mask is not None:
-    overlay_concept = create_egg_overlay(img_rgb, concept_mask, color=(0, 180, 255))
-    area_concept = int(np.sum(concept_mask > 0))
-else:
-    overlay_concept = None
-    area_concept = 0
-"""))
-
-    # Comparison 1: Uncorrected SAM 2 vs Corrected SAM 2
-    cells.append(md("""
-### 9.1 Comparison 1: Uncorrected SAM 2 vs. Corrected SAM 2
-
-#### What Was Wrong in Uncorrected SAM 2:
-- **Single Center Point `(w//2, h//2)`**: On a uniform macro white egg shell, a single click is ambiguous—SAM 2 treats the specular reflection spot as the target object.
-- **Strict 50% Area Cap (`area_fraction > 0.50`)**: Discarded the true macro egg (~76% of the frame), forcing fallback to Level-0 sub-part speckles.
-
-#### What We Corrected:
-1. **Expanded Area Ceiling (`0.50` $\\to$ `0.95`)**: Allows macro close-up eggs filling up to 95% of the frame.
-2. **Tight 5-Point Spatial Anchor Grid (`w//16, h//16`)**: Gives SAM 2 multi-point evidence across the shell interior without spilling onto background cloth.
-3. **Solidity² + Elliptical Aspect Ratio + IoU Prior**: Ranks whole smooth ovoid masks above fragmented specular highlights.
-"""))
-    cells.append(code("""
-def plot_pair_with_bitmasks(img_rgb, mask_a, overlay_a, title_a, color_a, mask_b, overlay_b, title_b, color_b, suptitle):
-    \"\"\"
-    Plots a 2x3 grid so every model explicitly shows:
-      Col 1: Real Input Image
-      Col 2: Binary Bit Mask (White=Egg, Black=Background)
-      Col 3: Overlay on Real Image
-    \"\"\"
-    fig, axes = plt.subplots(2, 3, figsize=(15, 9))
-    
-    # Row 1: Model A
+def plot_pair_with_bitmasks(img_rgb, short_name, mask_a, overlay_a, title_a, color_a, mask_b, overlay_b, title_b, color_b, suptitle):
+    fig, axes = plt.subplots(2, 3, figsize=(16, 9))
     axes[0, 0].imshow(img_rgb)
-    axes[0, 0].set_title(f"Real Image: {img_name}", fontsize=11, fontweight="bold")
+    axes[0, 0].set_title(f"Real: {short_name}", fontsize=10, fontweight="bold")
     axes[0, 0].axis("off")
-    
+
     axes[0, 1].imshow(mask_a, cmap="gray", vmin=0, vmax=255)
-    axes[0, 1].set_title(f"Bit Mask: {title_a}", fontsize=10, color=color_a, fontweight="bold")
+    axes[0, 1].set_title(f"Bit Mask: {title_a}", fontsize=9.5, color=color_a, fontweight="bold")
     axes[0, 1].axis("off")
-    
+
     axes[0, 2].imshow(overlay_a)
-    axes[0, 2].set_title(f"Real + Overlay: {title_a}", fontsize=10, color=color_a, fontweight="bold")
+    axes[0, 2].set_title(f"Overlay: {title_a}", fontsize=9.5, color=color_a, fontweight="bold")
     axes[0, 2].axis("off")
-    
-    # Row 2: Model B
+
     axes[1, 0].imshow(img_rgb)
-    axes[1, 0].set_title(f"Real Image: {img_name}", fontsize=11, fontweight="bold")
+    axes[1, 0].set_title(f"Real: {short_name}", fontsize=10, fontweight="bold")
     axes[1, 0].axis("off")
-    
+
     axes[1, 1].imshow(mask_b, cmap="gray", vmin=0, vmax=255)
-    axes[1, 1].set_title(f"Bit Mask: {title_b}", fontsize=10, color=color_b, fontweight="bold")
+    axes[1, 1].set_title(f"Bit Mask: {title_b}", fontsize=9.5, color=color_b, fontweight="bold")
     axes[1, 1].axis("off")
-    
+
     axes[1, 2].imshow(overlay_b)
-    axes[1, 2].set_title(f"Real + Overlay: {title_b}", fontsize=10, color=color_b, fontweight="bold")
+    axes[1, 2].set_title(f"Overlay: {title_b}", fontsize=9.5, color=color_b, fontweight="bold")
     axes[1, 2].axis("off")
-    
-    plt.suptitle(suptitle, fontsize=14, fontweight="bold")
+
+    plt.suptitle(suptitle, fontsize=13, fontweight="bold")
     plt.tight_layout()
     plt.show()
 
-plot_pair_with_bitmasks(
-    img_rgb,
-    mask_uncorrected, overlay_uncorrected,
-    f"Uncorrected SAM 2 (Area: {area_uncorr:,} px | IoU: {iou_uncorr:.3f})", "red",
-    mask_corrected, overlay_corrected,
-    f"Corrected SAM 2 (Area: {area_corr:,} px | IoU: {iou_corr:.3f})", "green",
-    "Comparison 1: Uncorrected SAM 2 vs. Corrected SAM 2 (Real -> Bit Mask -> Overlay)"
-)
-"""))
+def run_full_comparison_on_image(target_substr):
+    target_path = image_paths[0]
+    for p in image_paths:
+        if target_substr in os.path.basename(p):
+            target_path = p
+            break
 
-    # Comparison 2: Uncorrected SAM 2 vs Live Text-Prompted Model (SAM 3 / Grounded-SAM 2)
-    cells.append(md("""
-### 9.2 Comparison 2: Uncorrected SAM 2 vs. Text-Prompted Concept Model (`prompt="egg"`)
-- **Uncorrected SAM 2**: Purely spatial; without semantic awareness of what an "egg" is, a single center click on a macro white shell collapses to internal lighting speckles.
-- **Text-Prompted Concept Model (`Grounded-SAM 2` or live `SAM 3`)**: Uses open-vocabulary text grounding (`"egg"`), recognizing the egg semantically without needing manual point clicks.
-"""))
-    cells.append(code("""
-if concept_mask is not None:
+    img_name = os.path.basename(target_path)
+    short_name = img_name.split("_jpg")[0]
+    print(f"\\n================================================================================")
+    print(f"Running real live comparison on: {img_name}")
+    print(f"================================================================================")
+
+    # 1. Uncorrected SAM 2
+    mask_uncorr, meta_uncorr, img_rgb = segment_egg_sam2_trial1_baseline(target_path, predictor)
+    overlay_uncorr = create_egg_overlay(img_rgb, mask_uncorr, color=(255, 0, 0))
+    area_uncorr = int(np.sum(mask_uncorr > 0))
+    iou_uncorr = float(meta_uncorr.get("iou", 0.0))
+
+    # 2. Corrected SAM 2
+    mask_corr, meta_corr, _ = segment_egg_sam2_refined(target_path, predictor)
+    overlay_corr = create_egg_overlay(img_rgb, mask_corr, color=(0, 220, 80))
+    area_corr = int(np.sum(mask_corr > 0))
+    iou_corr = float(meta_corr.get("predicted_iou", 0.0))
+
+    # 3. Grounded-SAM 2
+    mask_text, iou_text, text_label = None, None, None
+    if gd_model is not None:
+        try:
+            pil_img = Image.open(target_path).convert("RGB")
+            inputs = gd_processor(images=pil_img, text="egg.", return_tensors="pt").to(device)
+            with torch.no_grad():
+                outputs = gd_model(**inputs)
+            sig = inspect.signature(gd_processor.post_process_grounded_object_detection)
+            pp_kwargs = {"outputs": outputs, "input_ids": inputs.input_ids, "text_threshold": 0.25, "target_sizes": [pil_img.size[::-1]]}
+            pp_kwargs["threshold" if "threshold" in sig.parameters else "box_threshold"] = 0.25
+            det_res = gd_processor.post_process_grounded_object_detection(**pp_kwargs)[0]
+            if len(det_res["boxes"]) > 0:
+                best_det_idx = int(torch.argmax(det_res["scores"]))
+                box_xyxy = det_res["boxes"][best_det_idx].cpu().numpy()
+                det_score = float(det_res["scores"][best_det_idx])
+                predictor.set_image(img_rgb)
+                gd_masks, gd_scores, _ = predictor.predict(box=box_xyxy[None, :], multimask_output=False)
+                mask_text = (gd_masks[0].astype(np.uint8) * 255)
+                iou_text = float(gd_scores[0])
+                text_label = f"Grounded-SAM 2 (det={det_score:.2f})"
+                print(f"Grounded-SAM 2 succeeded! Box={np.round(box_xyxy, 1).tolist()}, IoU={iou_text:.3f}")
+        except Exception as e:
+            print(f"Grounded-SAM 2 notice: {e}")
+
+    # 4. Live SAM 3
+    mask_sam3, iou_sam3, sam3_label = None, None, None
+    if processor_sam3 is not None:
+        try:
+            pil_s3 = Image.open(target_path).convert("RGB")
+            with torch.inference_mode():
+                s3_state = processor_sam3.set_image(pil_s3)
+                out = processor_sam3.set_text_prompt(state=s3_state, prompt="egg")
+            if "masks" in out and len(out["masks"]) > 0:
+                best_s3_idx = int(torch.argmax(out["scores"])) if "scores" in out and len(out["scores"]) > 0 else 0
+                iou_sam3 = float(out["scores"][best_s3_idx].detach().cpu()) if "scores" in out and len(out["scores"]) > 0 else 0.0
+                mask_sam3 = (out["masks"][best_s3_idx].detach().cpu().numpy().squeeze() > 0).astype(np.uint8) * 255
+                sam3_label = "SAM 3 Live (Concept: 'egg')"
+                print(f"Live SAM 3 succeeded! Area={int(np.sum(mask_sam3 > 0)):,} px, Score={iou_sam3:.4f}")
+        except Exception as e:
+            print(f"SAM 3 live notice: {e}")
+
+    concept_mask = mask_sam3 if mask_sam3 is not None else mask_text
+    concept_iou = iou_sam3 if mask_sam3 is not None else iou_text
+    concept_name = sam3_label if mask_sam3 is not None else text_label
+
+    # Comparison 1: Uncorrected vs Corrected SAM 2
     plot_pair_with_bitmasks(
-        img_rgb,
-        mask_uncorrected, overlay_uncorrected,
-        f"Uncorrected SAM 2 (Area: {area_uncorr:,} px | IoU: {iou_uncorr:.3f})", "red",
-        concept_mask, overlay_concept,
-        f"{concept_name} (Area: {area_concept:,} px | IoU: {concept_iou:.3f})", "blue",
-        f"Comparison 2: Uncorrected SAM 2 vs. {concept_name} (Real -> Bit Mask -> Overlay)"
-    )
-else:
-    print("Skipping Comparison 2 plot because no live text-prompted model could run offline.")
-"""))
-
-    # Comparison 3: Corrected SAM 2 vs Live Text-Prompted Model + Real Pixel Agreement
-    cells.append(md("""
-### 9.3 Comparison 3: Corrected SAM 2 vs. Text-Prompted Concept Model (+ Real-Image Agreement)
-- Directly compares **Corrected SAM 2** (tight spatial anchors) against the independent **Text-Prompted Concept Model** (`Grounded-SAM 2` or live `SAM 3`) with a **genuine Cross-Model Pixel Agreement Map** blended over the real egg image.
-"""))
-    cells.append(code("""
-if concept_mask is not None:
-    plot_pair_with_bitmasks(
-        img_rgb,
-        mask_corrected, overlay_corrected,
-        f"Corrected SAM 2 (Area: {area_corr:,} px | IoU: {iou_corr:.3f})", "green",
-        concept_mask, overlay_concept,
-        f"{concept_name} (Area: {area_concept:,} px | IoU: {concept_iou:.3f})", "blue",
-        f"Comparison 3: Corrected SAM 2 vs. {concept_name} (Real -> Bit Mask -> Overlay)"
+        img_rgb, short_name,
+        mask_uncorr, overlay_uncorr, f"Uncorrected SAM 2 ({area_uncorr:,} px | IoU {iou_uncorr:.3f})", "red",
+        mask_corr, overlay_corr, f"Corrected SAM 2 ({area_corr:,} px | IoU {iou_corr:.3f})", "green",
+        f"[{short_name}] Comparison 1: Uncorrected SAM 2 vs. Corrected SAM 2"
     )
 
-    # Compute genuine agreement metrics between Corrected SAM 2 and independent Concept Model
-    b_corr = mask_corrected > 0
-    b_conc = concept_mask > 0
-    intersection = np.logical_and(b_corr, b_conc)
-    union = np.logical_or(b_corr, b_conc)
-    pair_iou = float(np.sum(intersection) / np.sum(union)) if np.sum(union) > 0 else 0.0
-
-    # Blend agreement colors directly onto the REAL image
-    agreement_overlay = img_rgb.copy()
-    alpha_agr = 0.45
-    for mask_region, col in [
-        (intersection, np.array([0, 210, 90])),
-        (np.logical_and(b_corr, ~b_conc), np.array([255, 60, 60])),
-        (np.logical_and(~b_corr, b_conc), np.array([60, 140, 255]))
-    ]:
-        if np.any(mask_region):
-            agreement_overlay[mask_region] = np.clip(
-                img_rgb[mask_region] * (1.0 - alpha_agr) + col * alpha_agr, 0, 255
-            ).astype(np.uint8)
-
-    fig, axes = plt.subplots(1, 3, figsize=(16, 5))
-    axes[0].imshow(img_rgb)
-    axes[0].set_title(f"Real Image: {img_name}", fontsize=11, fontweight="bold")
-    axes[0].axis("off")
-
-    axes[1].imshow(intersection.astype(np.uint8) * 255, cmap="gray", vmin=0, vmax=255)
-    axes[1].set_title(f"Intersection Bit Mask\\nOverlap: {int(np.sum(intersection)):,} px", fontsize=11, fontweight="bold")
-    axes[1].axis("off")
-
-    axes[2].imshow(agreement_overlay)
-    axes[2].set_title(f"Agreement on Real Image\\nReal Cross-Model IoU: {pair_iou:.4f}\\n(Green=Match, Red=SAM2-only, Blue=Text-only)", fontsize=10, color="green", fontweight="bold")
-    axes[2].axis("off")
-
-    plt.suptitle(f"Real Cross-Model Agreement: Corrected SAM 2 vs. {concept_name}", fontsize=13, fontweight="bold")
-    plt.tight_layout()
-    plt.show()
-else:
     pair_iou = None
-    print("Skipping Comparison 3 agreement map because no live text-prompted model ran.")
+    if concept_mask is not None:
+        overlay_concept = create_egg_overlay(img_rgb, concept_mask, color=(0, 180, 255))
+        area_concept = int(np.sum(concept_mask > 0))
 
-# Honest Experiment Log Table (Zero Fake / Hardcoded Numbers)
-rows = [
-    ("Uncorrected SAM 2 (1-Pt + 50% Cap)", "FAILED", f"{area_uncorr:,}", f"{iou_uncorr:.3f}", "Rejected macro egg (>50%), fell back to speckles"),
-    ("Corrected SAM 2 (5-Pt + 95% Cap + Solidity)", "SUCCESS", f"{area_corr:,}", f"{iou_corr:.3f}", "Fixed close-up + tight anchor prevented cloth bleed"),
-]
-if mask_text is not None:
-    rows.append((text_model_label, "SUCCESS", f"{int(np.sum(mask_text > 0)):,}", f"{iou_text:.3f}", "Ungated live open-vocab detector + SAM 2 box prompt"))
-if mask_sam3 is not None:
-    sam3_iou_str = f"{iou_sam3:.3f}" if iou_sam3 is not None else "N/A"
-    rows.append((sam3_label, "SUCCESS", f"{int(np.sum(mask_sam3 > 0)):,}", sam3_iou_str, "Live gated Meta SAM 3 concept prompt ('egg')"))
-else:
-    rows.append(("SAM 3 (facebook/sam3)", "SKIPPED", "N/A", "N/A", "Requires approved HF_TOKEN in Kaggle Secrets"))
+        # Comparison 2: Uncorrected SAM 2 vs Concept Model
+        plot_pair_with_bitmasks(
+            img_rgb, short_name,
+            mask_uncorr, overlay_uncorr, f"Uncorrected SAM 2 ({area_uncorr:,} px | IoU {iou_uncorr:.3f})", "red",
+            concept_mask, overlay_concept, f"{concept_name} ({area_concept:,} px | Score {concept_iou:.3f})", "blue",
+            f"[{short_name}] Comparison 2: Uncorrected SAM 2 vs. {concept_name}"
+        )
 
-print("\\n--- VERIFIED LIVE EXPERIMENT LOG (NO HARDCODED FALLBACKS) ---")
-header = f"{'Model Variant':<46} | {'Status':<8} | {'Area (px)':>10} | {'IoU':>6} | {'What Changed / Live Execution Notes'}"
-print(header)
-print("-" * len(header))
-for r in rows:
-    print(f"{r[0]:<46} | {r[1]:<8} | {r[2]:>10} | {r[3]:>6} | {r[4]}")
-if pair_iou is not None:
-    print(f"\\nGenuine Cross-Model IoU (Corrected SAM 2 vs {concept_name}): {pair_iou:.4f}")
+        # Comparison 3: Corrected SAM 2 vs Concept Model
+        plot_pair_with_bitmasks(
+            img_rgb, short_name,
+            mask_corr, overlay_corr, f"Corrected SAM 2 ({area_corr:,} px | IoU {iou_corr:.3f})", "green",
+            concept_mask, overlay_concept, f"{concept_name} ({area_concept:,} px | Score {concept_iou:.3f})", "blue",
+            f"[{short_name}] Comparison 3: Corrected SAM 2 vs. {concept_name}"
+        )
+
+        b_corr, b_conc = mask_corr > 0, concept_mask > 0
+        intersection = np.logical_and(b_corr, b_conc)
+        union = np.logical_or(b_corr, b_conc)
+        pair_iou = float(np.sum(intersection) / np.sum(union)) if np.sum(union) > 0 else 0.0
+
+        agreement_overlay = img_rgb.copy()
+        for mask_region, col in [
+            (intersection, np.array([0, 210, 90])),
+            (np.logical_and(b_corr, ~b_conc), np.array([255, 60, 60])),
+            (np.logical_and(~b_corr, b_conc), np.array([60, 140, 255]))
+        ]:
+            if np.any(mask_region):
+                agreement_overlay[mask_region] = np.clip(img_rgb[mask_region] * 0.55 + col * 0.45, 0, 255).astype(np.uint8)
+
+        fig, axes = plt.subplots(1, 3, figsize=(16, 5))
+        axes[0].imshow(img_rgb); axes[0].set_title(f"Real: {short_name}", fontsize=11, fontweight="bold"); axes[0].axis("off")
+        axes[1].imshow(intersection.astype(np.uint8) * 255, cmap="gray", vmin=0, vmax=255)
+        axes[1].set_title(f"Intersection Bit Mask ({int(np.sum(intersection)):,} px)", fontsize=11, fontweight="bold"); axes[1].axis("off")
+        axes[2].imshow(agreement_overlay)
+        axes[2].set_title(f"Agreement on Real Image (IoU: {pair_iou:.4f})\\nGreen=Match, Red=SAM2-only, Blue=Text-only", fontsize=10, color="green", fontweight="bold")
+        axes[2].axis("off")
+        plt.suptitle(f"[{short_name}] Cross-Model Agreement: Corrected SAM 2 vs. {concept_name}", fontsize=13, fontweight="bold")
+        plt.tight_layout(); plt.show()
+
+    rows = [
+        ("Uncorrected SAM 2 (1-Pt + 50% Cap)", f"{area_uncorr:,}", f"{iou_uncorr:.3f}"),
+        ("Corrected SAM 2 (5-Pt + 95% Cap + Solidity)", f"{area_corr:,}", f"{iou_corr:.3f}"),
+    ]
+    if mask_text is not None:
+        rows.append((text_label, f"{int(np.sum(mask_text > 0)):,}", f"{iou_text:.3f}"))
+    if mask_sam3 is not None:
+        rows.append((sam3_label, f"{int(np.sum(mask_sam3 > 0)):,}", f"{iou_sam3:.3f}"))
+
+    print(f"\\n--- SUMMARY TABLE FOR {short_name} ---")
+    for r in rows:
+        print(f"  {r[0]:<44} | Area: {r[1]:>10} px | Score/IoU: {r[2]}")
+    if pair_iou is not None:
+        print(f"  Cross-Model IoU (Corrected SAM 2 vs {concept_name}): {pair_iou:.4f}")
+
+run_full_comparison_on_image("not_damaged_101")
+"""))
+
+    # Comparison on not_damaged_125 and not_damaged_153
+    cells.append(md("""
+### 9.1 White-on-White Occlusion Check (`not_damaged_125`) & Shaded Rim Check (`not_damaged_153`)
+We now run the exact same live 3-model comparison (**Uncorrected SAM 2**, **Corrected SAM 2**, **Grounded-SAM 2**, and **Live SAM 3**) on `not_damaged_125` (white egg behind folded white cloth) and `not_damaged_153` (shaded egg on textured grey surface).
+"""))
+    cells.append(code("""
+run_full_comparison_on_image("not_damaged_125")
+run_full_comparison_on_image("not_damaged_153")
+
+# Free comparison models before full 160-image batch loop
+del gd_model, gd_processor, sam3_model, processor_sam3
+if torch.cuda.is_available():
+    torch.cuda.empty_cache()
+print("VRAM cleared for full 160-image batch inference!")
 """))
 
     # Cell 10: Verification on Additional Standard Samples

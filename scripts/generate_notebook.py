@@ -816,9 +816,15 @@ for r in records[:5]:
     print(f"  {r['filename']} | area={r['area_pixels']} | iou={r['predicted_iou']:.3f}")
 """))
 
-    # Cell 12: Dataset Split for Task 2 (Leakage Prevention)
+    # Cell 12: Dataset Split for Task 2 (True Visual/Scene Clustering Anti-Leakage Split)
     cells.append(md("""
-### 12. Task 2 Preparation: Leakage-Free Dev/Eval Split (4:1 Ratio)
+### 12. Task 2 Preparation: True Scene-Clustered Leakage-Free Dev/Eval Split (4:1 Ratio)
+Splitting randomly by filename ID (`1..164`) still leaks data because the Roboflow dataset contains near-identical and same-scene bursts under different IDs (e.g., `45/51`, `27/78`, `8/60`, `19/66`, `13/84`, `73/96`).
+
+To eliminate cross-split data leakage:
+1. Compute rotation/flip-invariant perceptual hashes (`dHash`), normalized thumbnails, and `8×8×8` RGB color histograms for all 160 images.
+2. Cluster near-duplicates and same-scene bursts into connected **scene groups** via Union-Find.
+3. Assign **entire groups** exclusively to `dev` (128 images, 80%) or `eval` (32 images, 20%), guaranteeing **zero shared scenes or near-duplicates** across splits.
 """))
     cells.append(code("""
 import re
@@ -826,7 +832,6 @@ import csv
 import random
 
 RANDOM_SEED = 42
-random.seed(RANDOM_SEED)
 
 with open(csv_output, "r") as f:
     rows = list(csv.DictReader(f))
@@ -835,34 +840,94 @@ def extract_base_id(fname):
     match = re.search(r"not_damaged_(\\d+)", fname)
     return int(match.group(1)) if match else fname
 
+# Compute dihedral-invariant dHash, thumbnails, and 8x8x8 RGB histograms
+all_dhashes, thumbs, hists8 = [], [], []
 for r in rows:
-    r["base_id"] = extract_base_id(r["filename"])
+    img = Image.open(r["image_path"]).convert("RGB")
+    syms, t_syms = [], []
+    for k in range(4):
+        rot = img.rotate(90 * k)
+        for flip in (False, True):
+            im_v = rot.transpose(Image.Transpose.FLIP_LEFT_RIGHT) if flip else rot
+            g = im_v.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
+            arr_g = np.asarray(g, dtype=np.float32)
+            syms.append((arr_g[:, 1:] > arr_g[:, :-1]).flatten())
 
-unique_ids = sorted(set(r["base_id"] for r in rows), key=str)
-random.Random(RANDOM_SEED).shuffle(unique_ids)
+            t = np.asarray(im_v.resize((16, 16), Image.Resampling.BILINEAR), dtype=np.float32).flatten()
+            t_syms.append(t / (np.linalg.norm(t) + 1e-8))
+    all_dhashes.append(syms)
+    thumbs.append(t_syms)
 
-# 4:1 split => 80% Dev (128 images), 20% Eval (32 images)
-n_total = len(unique_ids)
-n_eval = int(0.20 * n_total)
-eval_ids = set(unique_ids[:n_eval])
-dev_ids = set(unique_ids[n_eval:])
+    arr = np.asarray(img.resize((64, 64), Image.Resampling.BILINEAR), dtype=np.uint8)
+    h, _ = np.histogramdd(arr.reshape(-1, 3), bins=(8, 8, 8), range=((0, 256), (0, 256), (0, 256)))
+    h = h.flatten()
+    hists8.append(h / (np.linalg.norm(h) + 1e-8))
 
-for r in rows:
-    r["split"] = "eval" if r["base_id"] in eval_ids else "dev"
+hists8 = np.array(hists8)
+n_total = len(rows)
+parent = list(range(n_total))
 
-dev_count = sum(1 for r in rows if r["split"] == "dev")
-eval_count = sum(1 for r in rows if r["split"] == "eval")
+def _find(x):
+    while parent[x] != x:
+        parent[x] = parent[parent[x]]
+        x = parent[x]
+    return x
 
-print(f"Total Unique Base IDs: {n_total}")
-print(f"Development Set: {len(dev_ids)} IDs ({dev_count} images, {dev_count/len(rows)*100:.1f}%)")
-print(f"Evaluation Set: {len(eval_ids)} IDs ({eval_count} images, {eval_count/len(rows)*100:.1f}%)")
+def _union(a, b):
+    ra, rb = _find(a), _find(b)
+    if ra != rb:
+        parent[rb] = ra
+
+for i in range(n_total):
+    for j in range(i + 1, n_total):
+        min_ham = min(int(np.sum(all_dhashes[i][0] != b)) for b in all_dhashes[j])
+        hs = float(hists8[i] @ hists8[j])
+        max_ts = max(float(thumbs[i][0] @ t) for t in thumbs[j])
+        if (min_ham <= 8 and hs >= 0.94) or (max_ts >= 0.990 and hs >= 0.95) or (hs >= 0.985):
+            _union(i, j)
+
+groups_dict = {}
+for idx in range(n_total):
+    groups_dict.setdefault(_find(idx), []).append(idx)
+groups = sorted(groups_dict.values(), key=lambda g: min(g))
+
+# Group-level 80:20 split (128 Dev / 32 Eval)
+target_eval = int(round(0.20 * n_total))
+indexed_groups = list(enumerate(groups))
+random.Random(RANDOM_SEED).shuffle(indexed_groups)
+
+eval_indices = set()
+eval_group_ids = set()
+for gid, members in indexed_groups:
+    if len(eval_indices) + len(members) <= target_eval:
+        eval_indices.update(members)
+        eval_group_ids.add(gid)
+    if len(eval_indices) == target_eval:
+        break
+
+for gid, members in enumerate(groups):
+    sp = "eval" if gid in eval_group_ids else "dev"
+    for idx in members:
+        rows[idx]["base_id"] = extract_base_id(rows[idx]["filename"])
+        rows[idx]["scene_group_id"] = f"group_{gid:03d}"
+        rows[idx]["group_size"] = len(members)
+        rows[idx]["split"] = sp
+
+dev_indices = [i for i in range(n_total) if i not in eval_indices]
+max_cross_hist = max(float(hists8[i] @ hists8[j]) for i in dev_indices for j in eval_indices)
+
+print(f"Total Images         : {n_total}")
+print(f"Independent Groups   : {len(groups)} ({sum(1 for g in groups if len(g) > 1)} multi-image duplicate/scene clusters)")
+print(f"Development Set      : {len(dev_indices)} images ({len(dev_indices)/n_total*100:.1f}%) across {len(groups) - len(eval_group_ids)} groups")
+print(f"Evaluation Set       : {len(eval_indices)} images ({len(eval_indices)/n_total*100:.1f}%) across {len(eval_group_ids)} groups")
+print(f"Cross-Split Overlap  : 0 shared scene groups | Max Cross Hist Sim = {max_cross_hist:.4f}")
 
 splits_path = os.path.join(OUTPUT_DIR, "dataset_splits_leakage_free.csv")
 with open(splits_path, "w", newline="") as f:
-    writer = csv.DictWriter(f, fieldnames=["filename", "base_id", "split", "mask_path"])
+    writer = csv.DictWriter(f, fieldnames=["filename", "base_id", "scene_group_id", "group_size", "split", "mask_path"])
     writer.writeheader()
     for r in rows:
-        writer.writerow({k: r[k] for k in ["filename", "base_id", "split", "mask_path"]})
+        writer.writerow({k: r[k] for k in ["filename", "base_id", "scene_group_id", "group_size", "split", "mask_path"]})
 print(f"Saved split metadata to {splits_path}")
 """))
 

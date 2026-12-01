@@ -628,7 +628,7 @@ def run_full_comparison_on_image(target_substr):
     if processor_sam3 is not None:
         try:
             pil_s3 = Image.open(target_path).convert("RGB")
-            with torch.inference_mode():
+            with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=(device == "cuda")):
                 s3_state = processor_sam3.set_image(pil_s3)
                 out = processor_sam3.set_text_prompt(state=s3_state, prompt="egg")
             if "masks" in out and len(out["masks"]) > 0:

@@ -7220,6 +7220,109 @@ if _show_idxs:
     plt.show()
 """))
 
+    cells.append(md("""
+### 29B. Failure Audit: Inspecting All Remaining `NO_MATCH` Cases from Shape-First Step 3
+
+To understand exactly why `29 / 128` Dev images still score `NO_MATCH` in Step 3 (`Mean IoU = 0.6446` vs. `Median IoU = 0.8851`), we list and visualize **every** `NO_MATCH` image (`match_status != "MATCHED"`), reporting:
+1. Whether the raw SAM 2 mask itself had inverted polarity (`InvGT`) or abnormal area/solidity (`GT_Area%`, `GT_Sol`) vs. a clean solid egg GT;
+2. Whether **any** candidate in the Top-20 multi-scale shape pool hit the intended egg (**`PoolOracleIoU`**) — separating **Selection Misses** (`PoolOracleIoU >= 0.50`) from **Pool/Edge/Occlusion Misses** (`PoolOracleIoU < 0.50`);
+3. Top-1 winning distractor metadata (`L`, `support_frac`, `dE`, `dome_resid`, `gc_mode`).
+"""))
+
+    cells.append(code("""# ============================================================================
+# Section 29B — Print & Visualize ALL Remaining NO_MATCH Dev Failures
+# ============================================================================
+_nomatch_indices = [i for i, r in enumerate(sec29_step3_records) if r["match_status"] != "MATCHED"]
+print(f"Total Step 3 NO_MATCH Dev images: {len(_nomatch_indices)} / {len(sec29_step3_records)}")
+print(f"{'#':>2} | {'Image':<22} | {'Inv':>3} {'GTA%':>5} {'GTSol':>5} | {'Step3':>5} {'Oracl':>5} | {'Top1_L':>6} {'Sup':>4} {'dE':>4} {'DomR':>5} | {'Failure Category'}")
+print("-" * 108)
+
+_nomatch_rows = []
+for rank_k, di in enumerate(_nomatch_indices, start=1):
+    d = _dev_shape_cache[di]
+    r2 = sec28_step2_records[di]
+    r3 = sec29_step3_records[di]
+    gt = r3["matched_gt"]
+    gt_u8 = (gt > 0).astype(np.uint8)
+    gt_area_pct = float(gt_u8.mean() * 100.0)
+    cnts_g, _ = cv2.findContours(gt_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if cnts_g:
+        mc_g = max(cnts_g, key=cv2.contourArea)
+        gt_sol = float(cv2.contourArea(mc_g)) / max(1.0, float(cv2.contourArea(cv2.convexHull(mc_g))))
+    else:
+        gt_sol = 0.0
+
+    # Find best IoU among all Top-20 candidates in Step 2 pool
+    best_pool_iou = 0.0
+    best_pool_mask = np.zeros_like(gt_u8)
+    for pc in r2.get("pool", []):
+        pm_full = render_template_mask(SHAPE_TEMPLATES[pc["ti"]], pc["x"], pc["y"], d["rgb"].shape[:2], work_s=SHAPE_CFG["S"])
+        piou = _sec26_match_same_egg(pm_full, pm_full, d["gt_corr"], min_gt_px=250)["metrics"]["iou"]
+        if piou > best_pool_iou:
+            best_pool_iou = piou
+            best_pool_mask = pm_full
+
+    top_info = r2["pool"][0]["info"] if r2.get("pool") else {}
+    top_L = SHAPE_TEMPLATES[r2["sel_ti"]]["L"] if r2.get("pool") else 0
+    sup = float(top_info.get("support_frac", 0.0))
+    dE_v = float(top_info.get("dE", 0.0))
+    dom_r = float(top_info.get("dome_resid", 0.0))
+
+    if gt_area_pct < 2.2 or gt_sol < 0.72:
+        cat = "LIKELY_BAD_OR_NON_EGG_GT"
+    elif best_pool_iou >= 0.50:
+        cat = "SELECTION_MISS (In Top-20 Pool)"
+    else:
+        cat = "POOL_MISS (Scale/Edge/Occlusion)"
+
+    short_fn = d["filename"].split("_jpg")[0]
+    print(f"{rank_k:2d} | {short_fn:<22} | {str(d['is_inv'])[0]:>3} {gt_area_pct:>4.1f}% {gt_sol:>5.2f} | "
+          f"{r3['metrics']['iou']:>5.3f} {best_pool_iou:>5.3f} | {top_L:>6d} {sup:>4.2f} {dE_v:>4.1f} {dom_r:>5.1f} | {cat}")
+    _nomatch_rows.append({
+        "di": di, "short_fn": short_fn, "cat": cat,
+        "gt_area_pct": gt_area_pct, "gt_sol": gt_sol,
+        "step3_iou": r3["metrics"]["iou"], "oracle_iou": best_pool_iou,
+        "oracle_mask": best_pool_mask, "top_L": top_L,
+    })
+
+if _nomatch_rows:
+    n_bad_gt = sum(1 for x in _nomatch_rows if "BAD" in x["cat"])
+    n_sel = sum(1 for x in _nomatch_rows if "SELECTION" in x["cat"])
+    n_pool = sum(1 for x in _nomatch_rows if "POOL_MISS" in x["cat"])
+    print(f"\\nBreakdown -> Likely Non-Egg/Bad GT: {n_bad_gt} | Selection Misses: {n_sel} | Pool/Edge/Occlusion Misses: {n_pool}")
+
+    # Plot ALL NO_MATCH failures cleanly (split into chunks of 10 rows per figure so every image stays sharp)
+    chunk_sz = 10
+    for c_start in range(0, len(_nomatch_rows), chunk_sz):
+        sub = _nomatch_rows[c_start:c_start + chunk_sz]
+        fig, axes = plt.subplots(len(sub), 5, figsize=(22, 3.6 * len(sub)))
+        if len(sub) == 1:
+            axes = np.expand_dims(axes, axis=0)
+        _cols = ["1. Original", "2. Raw SAM2 Mask", "3. Corrected Target GT", "4. Top-20 Pool Best", "5. Step 3 Top-1 Pred"]
+        for ci, ct in enumerate(_cols):
+            axes[0, ci].set_title(ct, fontsize=11, fontweight="bold")
+        for ri, row in enumerate(sub):
+            di = row["di"]
+            d = _dev_shape_cache[di]
+            rgb = d["rgb"]
+            raw_gt_vis = (1 - d["gt_corr"]) if d["is_inv"] else d["gt_corr"]
+            r3 = sec29_step3_records[di]
+            panels = [
+                (rgb, f"#{c_start+ri+1} {row['short_fn']}\\n{row['cat'][:24]}"),
+                (cv2.cvtColor(raw_gt_vis * 255, cv2.COLOR_GRAY2RGB), f"Inv={d['is_inv']} | GTA={row['gt_area_pct']:.1f}%\\nSol={row['gt_sol']:.2f}"),
+                (create_egg_overlay(rgb, r3["matched_gt"], color=(40, 220, 90)), "Corrected Target GT"),
+                (create_egg_overlay(rgb, row["oracle_mask"], color=(0, 200, 255)), f"Pool Oracle IoU={row['oracle_iou']:.3f}"),
+                (create_egg_overlay(rgb, r3["final_mask"], color=(255, 70, 70)), f"Step3 IoU={row['step3_iou']:.3f} (L={row['top_L']})"),
+            ]
+            for ci, (im_v, lbl) in enumerate(panels):
+                axes[ri, ci].imshow(im_v)
+                axes[ri, ci].set_xlabel(lbl, fontsize=9)
+                axes[ri, ci].set_xticks([]); axes[ri, ci].set_yticks([])
+        plt.suptitle(f"Step 3 NO_MATCH Audit (Cases {c_start+1}-{c_start+len(sub)} of {len(_nomatch_rows)})", fontsize=13, fontweight="bold")
+        plt.tight_layout()
+        plt.show()
+"""))
+
     # =========================================================================
     # SECTION 30: TASK 3 — HELD-OUT EVALUATION ON THE 32 EVAL IMAGES
     # =========================================================================

@@ -931,9 +931,297 @@ with open(splits_path, "w", newline="") as f:
 print(f"Saved split metadata to {splits_path}")
 """))
 
-    # Cell 13: Task 4 Video Tracking Architecture (Preview)
+    # =========================================================================
+    # TASK 2: IMPLEMENTATION OF HSV (CLASSICAL IMAGE PROCESSING)
+    # =========================================================================
     cells.append(md("""
-### 13. Task 4: Video Tracking Architecture Preview
+---
+## 13. Task 2: Implementation of HSV (Classical Image Processing Egg Segmentation)
+
+> **This section is the official implementation of HSV (Hue, Saturation, Value) classical image processing segmentation for Task 2.**
+
+### Why HSV Color Space?
+In standard RGB, shadow and brightness variations alter all three channels `(R, G, B)` simultaneously, making fixed thresholds fragile. Converting to **HSV** (`cv2.COLOR_RGB2HSV`, where $H \\in [0, 179]$, $S \\in [0, 255]$, $V \\in [0, 255]$) decouples:
+- **Hue ($H$)**: Pure chromatic color (separates green leaves, brown tables, or warm hands from neutral shells).
+- **Saturation ($S$)**: Color purity (white/off-white eggshells have very low saturation $S$, whereas skin, grass, and colored backgrounds have higher $S$).
+- **Value ($V$)**: Illumination/brightness (separates bright eggshells from dark shadows, laptop keyboards, and soil).
+
+### Leakage-Free Protocol
+- All HSV parameter tuning and trials below are evaluated **strictly on the `128` Development (`dev`) images** defined in `dataset_splits_leakage_free.csv`.
+- The **`32` Evaluation (`eval`) images** remain untouched during algorithm design.
+- **Task 1 SAM 2 binary masks** (`sam2_results/masks/`) serve as Ground Truth (`GT`).
+"""))
+
+    cells.append(code("""
+# ============================================================================
+# THIS IS THE IMPLEMENTATION OF HSV SEGMENTATION (TASK 2 - DEV SET ONLY)
+# ============================================================================
+import os
+import csv
+import cv2
+import numpy as np
+import matplotlib.pyplot as plt
+from tqdm.auto import tqdm
+
+# 1. Load Dev/Eval split & map filenames to image_path and SAM 2 GT mask_path
+summary_csv = os.path.join(OUTPUT_DIR, "sam2_segmentation_summary.csv")
+splits_csv = os.path.join(OUTPUT_DIR, "dataset_splits_leakage_free.csv")
+
+with open(summary_csv, "r") as f:
+    summary_map = {r["filename"]: r for r in csv.DictReader(f)}
+
+with open(splits_csv, "r") as f:
+    split_rows = list(csv.DictReader(f))
+
+dev_items = []
+eval_items = []
+for r in split_rows:
+    fname = r["filename"]
+    info = summary_map.get(fname, {})
+    item = {
+        "filename": fname,
+        "split": r["split"],
+        "scene_group_id": r.get("scene_group_id", ""),
+        "image_path": info.get("image_path", ""),
+        "gt_mask_path": r["mask_path"],
+    }
+    if r["split"] == "dev":
+        dev_items.append(item)
+    else:
+        eval_items.append(item)
+
+print(f"[HSV Setup] Loaded {len(dev_items)} Dev images and {len(eval_items)} held-out Eval images.")
+
+# 2. Segmentation Metrics Helper (IoU, Dice/F1, Precision, Recall)
+def compute_seg_metrics(pred_mask, gt_mask):
+    pred = pred_mask > 0
+    gt = gt_mask > 0
+    tp = int(np.sum(np.logical_and(pred, gt)))
+    fp = int(np.sum(np.logical_and(pred, ~gt)))
+    fn = int(np.sum(np.logical_and(~pred, gt)))
+
+    iou = tp / (tp + fp + fn) if (tp + fp + fn) > 0 else 0.0
+    dice = (2.0 * tp) / (2.0 * tp + fp + fn) if (2.0 * tp + fp + fn) > 0 else 0.0
+    precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+    recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+    return {"iou": iou, "dice": dice, "precision": precision, "recall": recall}
+
+# 3. HSV Trial A: Baseline Fixed Single-Range HSV Thresholding
+def segment_egg_hsv_baseline(image_rgb):
+    \"\"\"
+    HSV Trial A (Baseline):
+    - Gaussian blur (5x5)
+    - Single white-egg HSV range: H in [0, 179], S in [0, 65], V in [130, 255]
+    - Basic morphological open/close + largest connected contour
+    \"\"\"
+    blurred = cv2.GaussianBlur(image_rgb, (5, 5), 0)
+    hsv = cv2.cvtColor(blurred, cv2.COLOR_RGB2HSV)
+
+    lower_white = np.array([0, 0, 130], dtype=np.uint8)
+    upper_white = np.array([179, 65, 255], dtype=np.uint8)
+    raw_mask = cv2.inRange(hsv, lower_white, upper_white)
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    clean = cv2.morphologyEx(raw_mask, cv2.MORPH_OPEN, kernel)
+    clean = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, kernel)
+
+    contours, _ = cv2.findContours(clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    out_mask = np.zeros(image_rgb.shape[:2], dtype=np.uint8)
+    if contours:
+        largest = max(contours, key=cv2.contourArea)
+        if cv2.contourArea(largest) > 500:
+            cv2.drawContours(out_mask, [largest], -1, 255, thickness=-1)
+    return out_mask, hsv
+
+# 4. HSV Trial B: Refined Dual-Range HSV + Morphology + Egg Shape Scoring
+def segment_egg_hsv_refined(image_rgb):
+    \"\"\"
+    HSV Trial B (Refined HSV Implementation):
+    1. Gaussian blur (5x5) -> RGB to HSV conversion.
+    2. Dual-range HSV mask:
+       - Neutral/White eggshell: H in [0, 179], S in [0, 65], V in [115, 255]
+       - Warm-cream/shaded rim:  H in [0, 26] or [165, 179], S in [0, 95], V in [100, 255]
+    3. Morphological Opening (5x5) to remove isolated specks + Closing (11x11) to bridge
+       specular reflections and leaf shadows.
+    4. Contour ranking via Egg Shape Prior (area 1.5%-92%, solidity, circularity, centrality).
+    \"\"\"
+    h_img, w_img = image_rgb.shape[:2]
+    total_px = h_img * w_img
+
+    blurred = cv2.GaussianBlur(image_rgb, (5, 5), 0)
+    hsv = cv2.cvtColor(blurred, cv2.COLOR_RGB2HSV)
+
+    # Range 1: Clean white / neutral eggshell
+    mask_neutral = cv2.inRange(hsv, np.array([0, 0, 115], dtype=np.uint8), np.array([179, 65, 255], dtype=np.uint8))
+
+    # Range 2: Warm cream / slightly shaded rim
+    mask_warm_low = cv2.inRange(hsv, np.array([0, 0, 100], dtype=np.uint8), np.array([26, 95, 255], dtype=np.uint8))
+    mask_warm_high = cv2.inRange(hsv, np.array([165, 0, 100], dtype=np.uint8), np.array([179, 95, 255], dtype=np.uint8))
+
+    hsv_mask = cv2.bitwise_or(mask_neutral, cv2.bitwise_or(mask_warm_low, mask_warm_high))
+
+    # Morphological refinement
+    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    clean = cv2.morphologyEx(hsv_mask, cv2.MORPH_OPEN, k_open)
+    clean = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, k_close)
+
+    # Fill internal holes (e.g., bright specular highlights or small spots)
+    contours, _ = cv2.findContours(clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    out_mask = np.zeros((h_img, w_img), dtype=np.uint8)
+    if not contours:
+        return out_mask, hsv
+
+    best_cnt = None
+    best_score = -1.0
+
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        area_frac = area / total_px
+        if area_frac < 0.015 or area_frac > 0.92:
+            continue
+        perim = cv2.arcLength(cnt, True)
+        if perim == 0:
+            continue
+        circularity = 4.0 * np.pi * (area / (perim ** 2))
+        hull = cv2.convexHull(cnt)
+        hull_area = cv2.contourArea(hull)
+        solidity = area / hull_area if hull_area > 0 else 0.0
+
+        M = cv2.moments(cnt)
+        if M["m00"] > 0:
+            cx, cy = M["m10"] / M["m00"], M["m01"] / M["m00"]
+        else:
+            cx, cy = w_img / 2.0, h_img / 2.0
+        center_dist = np.sqrt(((cx - w_img / 2.0) ** 2 + (cy - h_img / 2.0) ** 2)) / np.sqrt((w_img / 2.0) ** 2 + (h_img / 2.0) ** 2)
+        centrality = max(0.1, 1.0 - 0.5 * center_dist)
+
+        score = (solidity ** 1.5) * min(1.0, circularity / 0.75) * centrality * min(1.0, area_frac / 0.10)
+        if score > best_score:
+            best_score = score
+            best_cnt = cnt
+
+    if best_cnt is None:
+        best_cnt = max(contours, key=cv2.contourArea)
+
+    if cv2.contourArea(best_cnt) > 500:
+        cv2.drawContours(out_mask, [best_cnt], -1, 255, thickness=-1)
+
+    return out_mask, hsv
+
+print("HSV Baseline (Trial A) and Refined HSV (Trial B) pipelines ready!")
+"""))
+
+    cells.append(code("""
+# ============================================================================
+# RUN HSV EXPERIMENTS ON THE 128 DEV IMAGES & LOG QUANTITATIVE RESULTS
+# ============================================================================
+HSV_DIR = "hsv_results"
+HSV_MASKS_DIR = os.path.join(HSV_DIR, "masks")
+HSV_OVERLAYS_DIR = os.path.join(HSV_DIR, "overlays")
+os.makedirs(HSV_MASKS_DIR, exist_ok=True)
+os.makedirs(HSV_OVERLAYS_DIR, exist_ok=True)
+
+trial_a_metrics = []
+trial_b_metrics = []
+hsv_records = []
+
+for item in tqdm(dev_items, desc="Task 2 HSV Evaluation (128 Dev Images)"):
+    img_bgr = cv2.imread(item["image_path"])
+    img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+    gt_mask = cv2.imread(item["gt_mask_path"], cv2.IMREAD_GRAYSCALE)
+
+    # Trial A: Baseline HSV
+    pred_a, _ = segment_egg_hsv_baseline(img_rgb)
+    m_a = compute_seg_metrics(pred_a, gt_mask)
+    trial_a_metrics.append(m_a)
+
+    # Trial B: Refined Dual-Range HSV + Shape Prior
+    pred_b, _ = segment_egg_hsv_refined(img_rgb)
+    m_b = compute_seg_metrics(pred_b, gt_mask)
+    trial_b_metrics.append(m_b)
+
+    stem = os.path.splitext(item["filename"])[0]
+    mask_out_path = os.path.join(HSV_MASKS_DIR, f"{stem}_hsv_mask.png")
+    overlay_out_path = os.path.join(HSV_OVERLAYS_DIR, f"{stem}_hsv_overlay.jpg")
+    cv2.imwrite(mask_out_path, pred_b)
+    overlay_rgb = create_egg_overlay(img_rgb, pred_b, color=(255, 0, 0))
+    cv2.imwrite(overlay_out_path, cv2.cvtColor(overlay_rgb, cv2.COLOR_RGB2BGR))
+
+    hsv_records.append({
+        "filename": item["filename"],
+        "scene_group_id": item["scene_group_id"],
+        "trial_a_iou": round(m_a["iou"], 4),
+        "trial_b_iou": round(m_b["iou"], 4),
+        "trial_b_dice": round(m_b["dice"], 4),
+        "trial_b_precision": round(m_b["precision"], 4),
+        "trial_b_recall": round(m_b["recall"], 4),
+        "hsv_mask_path": mask_out_path,
+        "hsv_overlay_path": overlay_out_path,
+    })
+
+hsv_csv = os.path.join(HSV_DIR, "hsv_dev_metrics.csv")
+with open(hsv_csv, "w", newline="") as f:
+    writer = csv.DictWriter(f, fieldnames=list(hsv_records[0].keys()))
+    writer.writeheader()
+    writer.writerows(hsv_records)
+
+def _avg(lst, key):
+    return float(np.mean([x[key] for x in lst])) if lst else 0.0
+
+print("\\n--- TASK 2: HSV EXPERIMENT LOG (128 DEV IMAGES vs SAM 2 GROUND TRUTH) ---")
+print(f"{'HSV Trial':<40} | {'Mean IoU':>8} | {'Mean Dice':>9} | {'Precision':>9} | {'Recall':>8}")
+print("-" * 85)
+print(f"{'Trial A: Baseline HSV (S<=65, V>=130)':<40} | {_avg(trial_a_metrics, 'iou'):>8.4f} | {_avg(trial_a_metrics, 'dice'):>9.4f} | {_avg(trial_a_metrics, 'precision'):>9.4f} | {_avg(trial_a_metrics, 'recall'):>8.4f}")
+print(f"{'Trial B: Refined Dual-HSV + Shape Prior':<40} | {_avg(trial_b_metrics, 'iou'):>8.4f} | {_avg(trial_b_metrics, 'dice'):>9.4f} | {_avg(trial_b_metrics, 'precision'):>9.4f} | {_avg(trial_b_metrics, 'recall'):>8.4f}")
+print(f"Saved HSV Dev masks & metrics to {HSV_DIR}/")
+"""))
+
+    cells.append(md("""
+### 13.1 Visual Inspection of HSV Segmentation Results (Dev Split)
+Comparing **Original Image** $\\to$ **Task 1 SAM 2 Ground Truth** $\\to$ **Task 2 HSV Prediction** $\\to$ **HSV Red Overlay** across sample Dev images (including top-performing and challenging samples).
+"""))
+
+    cells.append(code("""
+# Visualize 3 representative Dev samples (best, median, challenging)
+sorted_hsv = sorted(hsv_records, key=lambda r: r["trial_b_iou"], reverse=True)
+sample_picks = [sorted_hsv[0], sorted_hsv[len(sorted_hsv) // 2], sorted_hsv[-1]]
+labels = ["Best HSV Match", "Median HSV Match", "Challenging Failure Case"]
+
+fig, axes = plt.subplots(len(sample_picks), 4, figsize=(18, 12))
+for row_idx, (rec, tag) in enumerate(zip(sample_picks, labels)):
+    fname = rec["filename"]
+    img_bgr = cv2.imread(summary_map[fname]["image_path"])
+    img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+    gt_mask = cv2.imread(summary_map[fname]["mask_path"], cv2.IMREAD_GRAYSCALE)
+    hsv_mask = cv2.imread(rec["hsv_mask_path"], cv2.IMREAD_GRAYSCALE)
+    hsv_overlay = create_egg_overlay(img_rgb, hsv_mask, color=(255, 0, 0))
+    short_f = fname.split("_jpg")[0]
+
+    axes[row_idx, 0].imshow(img_rgb)
+    axes[row_idx, 0].set_title(f"{tag}\\nReal: {short_f}", fontsize=10, fontweight="bold")
+    axes[row_idx, 0].axis("off")
+
+    axes[row_idx, 1].imshow(gt_mask, cmap="gray")
+    axes[row_idx, 1].set_title("SAM 2 Ground Truth", fontsize=10, fontweight="bold")
+    axes[row_idx, 1].axis("off")
+
+    axes[row_idx, 2].imshow(hsv_mask, cmap="gray")
+    axes[row_idx, 2].set_title(f"HSV Pred Mask (IoU: {rec['trial_b_iou']:.3f})", fontsize=10, color="navy", fontweight="bold")
+    axes[row_idx, 2].axis("off")
+
+    axes[row_idx, 3].imshow(hsv_overlay)
+    axes[row_idx, 3].set_title(f"HSV Red Overlay (Dice: {rec['trial_b_dice']:.3f})", fontsize=10, color="darkred", fontweight="bold")
+    axes[row_idx, 3].axis("off")
+
+plt.suptitle("Task 2: Implementation of HSV Segmentation (Dev Split vs. SAM 2 GT)", fontsize=14, fontweight="bold")
+plt.tight_layout()
+plt.show()
+"""))
+
+    # Cell 14: Task 4 Video Tracking Architecture (Preview)
+    cells.append(md("""
+### 14. Task 4: Video Tracking Architecture Preview
 For Task 4, the assigned YouTube video (`https://www.youtube.com/watch?v=Y4JyV94y2_A`) showcases spinning raw and boiled eggs.
 SAM 2 natively includes `SAM2VideoPredictor` with temporal memory attention to propagate masks across spinning video frames.
 """))
@@ -944,13 +1232,13 @@ print("SAM 2 Video Predictor class verified:", SAM2VideoPredictor)
 print("Task 4 ready to track individual eggs across the spinning video sequence!")
 """))
 
-    # Cell 14: Summary & Roadmap
+    # Cell 15: Summary & Roadmap
     cells.append(md("""
-### 14. Summary & Assignment Roadmap
+### 15. Summary & Assignment Roadmap
 1. **Task 1 Completed**: Ground truth binary masks generated across all 160 images with verified IoU > 0.95.
-2. **Experiment Log Completed**: Documented Trial 1 (Uncorrected Baseline) $\\to$ Trial 3 (Refined SAM 2) $\\to$ SAM 3 concept prompting.
-3. **Task 2 Roadmap (Next Step)**: Develop classical image processing (color space thresholding, morphological filtering, ellipse fitting) on the 80% Development set.
-4. **Task 3 Roadmap**: Quantitative evaluation (Dice/F1, IoU, Precision, Recall) comparing Task 2 vs. Task 1 Ground Truth + Qualitative failure mode analysis.
+2. **Experiment Log Completed**: Documented Trial 1 (Uncorrected Baseline) $\\to$ Trial 3 (Refined SAM 2) $\\to$ Grounded-SAM 2 & Live SAM 3.
+3. **Task 2 HSV Implemented**: Implemented Baseline & Refined Dual-Range HSV classical segmentation strictly on the 128 Dev images.
+4. **Task 3 Roadmap**: Quantitative evaluation (Dice/F1, IoU, Precision, Recall) on the held-out 32 Eval images + Qualitative failure mode analysis.
 5. **Task 4 Roadmap**: Run egg tracking on the YouTube video using SAM 2 Video Predictor.
 """))
 

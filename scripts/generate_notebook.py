@@ -4773,11 +4773,313 @@ plt.show()
 """))
 
     # =========================================================================
-    # SECTION 24: TASK 3 — HELD-OUT EVALUATION ON THE 32 EVAL IMAGES
+    # SECTION 24: SAM 2 POLARITY CHECK, INTENDED EGG VERIFICATION & RERUN
     # =========================================================================
     cells.append(md("""
 ---
-## 24. Task 3: Evaluation & Qualitative Analysis on Held-Out Eval Split (32 Images)
+## 24. SAM 2 Mask Polarity Verification, Intended-Egg Check & 4-Image Comparison Rerun
+
+Before interpreting any low-IoU or zero-seed-overlap results on **`not_damaged_134`**, **`not_damaged_147`**, **`not_damaged_121`**, and **`not_damaged_95`**, we audit the **SAM 2 evaluation mask itself**:
+1. **Verify SAM 2 Mask Polarity**: Display every raw SAM 2 mask directly in **Black & White (`0` vs `255`)** alongside measured border coverage, area fraction, and CIE $L^*$ lightness of white vs. black regions to confirm whether **white = egg** or **white = background (inverted)**.
+2. **Verify the Intended Egg (Multi-Egg Correspondence)**: For multi-egg scenes (`134`, `147`, `121`), map disconnected SAM 2 reference components against all detected egg candidates so we know explicitly whether the candidate and SAM 2 reference refer to the same egg instance.
+3. **Correct Inverted Evaluation Masks**: Construct `gt_eval = 255 - raw_gt` when polarity is inverted (`white = background`) and recalculate **IoU**, **Dice**, **Precision**, **Recall**, and **FG Seed Overlap**.
+4. **Rerun the 4-Image Comparison**: Re-run **Existing Pipeline (`Section 22`)** vs. **Corrected Seed-Generation Pipeline (`Section 23 Step 3`)** keeping **all existing GrabCut settings unchanged**.
+"""))
+
+    cells.append(code("""
+# ============================================================================
+# SECTION 24A: SAM 2 RAW MASK POLARITY AUDIT + INTENDED-EGG ALIGNMENT
+# ============================================================================
+import os, cv2, numpy as np, matplotlib.pyplot as plt
+
+TARGET_4_AUDIT = ["not_damaged_134", "not_damaged_147", "not_damaged_121", "not_damaged_95"]
+
+if "segment_egg_lab_gray_canny_grabcut" not in globals() or "segment_egg_lgc_fixed_seeds" not in globals():
+    raise RuntimeError("Please run Sections 22 and 23 first so both pipelines and `dev_items` are loaded.")
+
+
+def verify_sam2_mask_polarity(raw_gt_mask, image_rgb):
+    \"\"\"
+    Determine objectively from border wrap, area fraction, solidity, and lightness
+    whether white (255) in raw_gt_mask represents EGG or INVERTED BACKGROUND.
+    \"\"\"
+    h_i, w_i = raw_gt_mask.shape
+    total_px = float(h_i * w_i)
+    white_b = raw_gt_mask > 127
+    black_b = ~white_b
+
+    white_area_frac = float(np.sum(white_b)) / total_px
+    black_area_frac = 1.0 - white_area_frac
+
+    border = np.zeros((h_i, w_i), dtype=bool)
+    border[:3, :] = True; border[-3:, :] = True
+    border[:, :3] = True; border[:, -3:] = True
+    border_px = max(1, int(np.sum(border)))
+    white_border_frac = float(np.sum(white_b & border)) / float(border_px)
+    black_border_frac = float(np.sum(black_b & border)) / float(border_px)
+
+    L_img = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2LAB)[..., 0].astype(np.float32)
+    white_mean_L = float(np.mean(L_img[white_b])) if np.any(white_b) else 0.0
+    black_mean_L = float(np.mean(L_img[black_b])) if np.any(black_b) else 0.0
+
+    # Compute largest component solidity for white vs black
+    def _largest_sol(mask_b):
+        cnts, _ = cv2.findContours(mask_b.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not cnts:
+            return 0.0
+        cnt = max(cnts, key=cv2.contourArea)
+        ha = float(cv2.contourArea(cv2.convexHull(cnt)))
+        return float(cv2.contourArea(cnt)) / ha if ha > 0 else 0.0
+
+    white_sol = _largest_sol(white_b)
+    black_sol = _largest_sol(black_b)
+
+    edges_dominated = sum([
+        float(np.mean(white_b[:3, :])) > 0.50,
+        float(np.mean(white_b[-3:, :])) > 0.50,
+        float(np.mean(white_b[:, :3])) > 0.50,
+        float(np.mean(white_b[:, -3:])) > 0.50,
+    ])
+    # Inverted background wraps 3+ frame borders or >=55% of total border with >=45% area
+    is_inverted = bool(
+        (white_border_frac >= 0.55 and white_area_frac >= 0.45)
+        or (edges_dominated >= 3 and white_area_frac >= 0.40)
+        or (white_area_frac >= 0.72 and black_mean_L > white_mean_L + 10.0)
+    )
+    polarity_label = "INVERTED (White=BG, Black=Egg)" if is_inverted else "NORMAL (White=Egg, Black=BG)"
+    corrected_gt = np.where(black_b, 255, 0).astype(np.uint8) if is_inverted else np.where(white_b, 255, 0).astype(np.uint8)
+
+    return {
+        "is_inverted": is_inverted,
+        "polarity_label": polarity_label,
+        "corrected_gt": corrected_gt,
+        "white_area_frac": white_area_frac,
+        "black_area_frac": black_area_frac,
+        "white_border_frac": white_border_frac,
+        "black_border_frac": black_border_frac,
+        "white_mean_L": white_mean_L,
+        "black_mean_L": black_mean_L,
+        "white_sol": white_sol,
+        "black_sol": black_sol,
+    }
+
+
+def match_intended_egg_in_gt(candidates, selected_mask, gt_eval_mask, h_i, w_i):
+    \"\"\"
+    Inspect all egg components in `gt_eval_mask` vs extracted candidates so multi-egg
+    correspondence is explicitly verified (without leaking GT into segmentation).
+    \"\"\"
+    img_diag = float(np.hypot(h_i, w_i))
+    gt_b = gt_eval_mask > 0
+    num_gt, gt_lbls, gt_st, gt_cents = cv2.connectedComponentsWithStats(gt_b.astype(np.uint8), connectivity=8)
+    gt_eggs = [
+        {"gt_id": i, "area": int(gt_st[i, cv2.CC_STAT_AREA]), "centroid": (float(gt_cents[i][0]), float(gt_cents[i][1])), "mask": np.where(gt_lbls == i, 255, 0).astype(np.uint8)}
+        for i in range(1, num_gt) if int(gt_st[i, cv2.CC_STAT_AREA]) >= 250
+    ]
+
+    sel_b = selected_mask > 0
+    M_s = cv2.moments(sel_b.astype(np.uint8))
+    sel_cent = (float(M_s["m10"] / M_s["m00"]), float(M_s["m01"] / M_s["m00"])) if M_s["m00"] > 0 else (w_i / 2.0, h_i / 2.0)
+
+    # Check overlap of selected_mask against full gt_eval and against each individual GT egg component
+    best_gt_match = None
+    best_sel_gt_iou = -1.0
+    for ge in gt_eggs:
+        iou_k = compute_seg_metrics(selected_mask, ge["mask"])["iou"]
+        dist_k = float(np.hypot(sel_cent[0] - ge["centroid"][0], sel_cent[1] - ge["centroid"][1])) / max(1.0, img_diag)
+        if iou_k > best_sel_gt_iou:
+            best_sel_gt_iou = iou_k
+            best_gt_match = {**ge, "iou_with_selected": iou_k, "dist_norm": dist_k}
+
+    # Check if an unselected extracted candidate matches SAM2 intended egg better (multi-egg target discrepancy)
+    best_cand_for_gt = None
+    best_cand_gt_iou = -1.0
+    for cand in candidates:
+        ciou = compute_seg_metrics(cand["mask"], gt_eval_mask)["iou"]
+        if ciou > best_cand_gt_iou:
+            best_cand_gt_iou = ciou
+            best_cand_for_gt = cand
+
+    same_egg = bool(best_gt_match is not None and (best_sel_gt_iou >= 0.25 or (best_gt_match["dist_norm"] <= 0.16 and np.any(sel_b & (best_gt_match["mask"] > 0)))))
+    if len(gt_eggs) >= 2 and same_egg and compute_seg_metrics(selected_mask, gt_eval_mask)["recall"] < 0.70:
+        status = f"SAME_PRIMARY_EGG (SAM2 has {len(gt_eggs)} eggs; selected 1)"
+    elif same_egg:
+        status = "SAME_INTENDED_EGG"
+    elif best_cand_for_gt is not None and best_cand_gt_iou >= 0.35:
+        status = f"DIFF_EGG_INSTANCE (Cand#{best_cand_for_gt['label']} matches GT IoU={best_cand_gt_iou:.2f})"
+    else:
+        status = "NO_MATCHING_EGG_CAND"
+
+    matched_gt_mask = best_gt_match["mask"] if (best_gt_match is not None and len(gt_eggs) >= 2) else gt_eval_mask
+    return {
+        "status": status,
+        "same_egg": same_egg,
+        "gt_egg_count": len(gt_eggs),
+        "best_sel_gt_iou": max(0.0, best_sel_gt_iou),
+        "matched_gt_mask": matched_gt_mask,
+        "best_cand_for_gt": best_cand_for_gt,
+        "best_cand_gt_iou": max(0.0, best_cand_gt_iou),
+    }
+
+
+print("=== 1 & 2. SAM 2 POLARITY CHECK (RAW B&W) + MULTI-EGG TARGET CORRESPONDENCE ===")
+print(f"{'Image':<16} | {'White%':>6} | {'W_Bord%':>7} | {'B_Bord%':>7} | {'W_L*':>5} | {'B_L*':>5} | {'Polarity Verdict':<31} | {'GT_Eggs':>7} | {'Intended-Egg Check'}")
+print("-" * 136)
+
+audit24_items = []
+for pref in TARGET_4_AUDIT:
+    item = next((it for it in dev_items if it["filename"].startswith(pref + "_")), None)
+    if item is None:
+        continue
+    img_rgb = cv2.cvtColor(cv2.imread(item["image_path"]), cv2.COLOR_BGR2RGB)
+    raw_gt = cv2.imread(item["gt_mask_path"], cv2.IMREAD_GRAYSCALE)
+    h_i, w_i = img_rgb.shape[:2]
+
+    pol = verify_sam2_mask_polarity(raw_gt, img_rgb)
+    gt_eval = pol["corrected_gt"]
+
+    # Run existing & fixed-seed pipelines with identical GrabCut settings (zero GT input)
+    res_old = segment_egg_lab_gray_canny_grabcut(img_rgb)
+    res_new = segment_egg_lgc_fixed_seeds(img_rgb)
+
+    align_info = match_intended_egg_in_gt(res_new["candidates"], res_new["selected_mask"], gt_eval, h_i, w_i)
+
+    print(
+        f"{pref:<16} | {pol['white_area_frac']*100:>5.1f}% | {pol['white_border_frac']*100:>6.1f}% | "
+        f"{pol['black_border_frac']*100:>6.1f}% | {pol['white_mean_L']:>5.1f} | {pol['black_mean_L']:>5.1f} | "
+        f"{pol['polarity_label']:<31} | {align_info['gt_egg_count']:>7} | {align_info['status']}"
+    )
+
+    # Also test what Fixed-Seeds + GrabCut (same settings!) gets if the candidate aligned with SAM2's intended egg is used (diagnostic only)
+    res_aligned_cand = None
+    if not align_info["same_egg"] and align_info["best_cand_for_gt"] is not None:
+        _cand_m = align_info["best_cand_for_gt"]["mask"]
+        _fb = extract_lab_gray_canny_candidates(img_rgb)
+        _rel_m, _ = assess_candidate_reliability([align_info["best_cand_for_gt"]], _cand_m, _fb)
+        _gc_m, _cf = generate_corrected_grabcut_seeds(_cand_m, is_reliable=_rel_m)
+        _fgc = run_grabcut_with_original_rgb(img_rgb, _gc_m, _cf, cfg=FIXED_SEED_CFG) if "run_grabcut_with_original_rgb" in globals() else _cf
+        res_aligned_cand = {"final_mask": _fgc, "gc_trimap": _gc_m}
+
+    audit24_items.append({
+        "prefix": pref,
+        "img_rgb": img_rgb,
+        "raw_gt": raw_gt,
+        "gt_eval": gt_eval,
+        "pol": pol,
+        "align": align_info,
+        "res_old": res_old,
+        "res_new": res_new,
+        "res_aligned_cand": res_aligned_cand,
+    })
+
+# Visual Check 1: Display RAW Binary SAM 2 Mask in Black & White + Corrected Mask
+fig, axes = plt.subplots(len(audit24_items), 5, figsize=(22, 4.1 * len(audit24_items)))
+if len(audit24_items) == 1:
+    axes = axes[np.newaxis, :]
+for r_idx, it in enumerate(audit24_items):
+    pol = it["pol"]
+    axes[r_idx, 0].imshow(it["img_rgb"]); axes[r_idx, 0].set_title(f"{it['prefix']}\\n1. Original Image", fontsize=9, fontweight="bold"); axes[r_idx, 0].axis("off")
+    axes[r_idx, 1].imshow(it["raw_gt"], cmap="gray", vmin=0, vmax=255); axes[r_idx, 1].set_title(f"2. Raw SAM2 Mask (B&W)\\nWhite={pol['white_area_frac']*100:.1f}% Bord={pol['white_border_frac']*100:.0f}%", fontsize=8.8, color=("crimson" if pol["is_inverted"] else "darkgreen"), fontweight="bold"); axes[r_idx, 1].axis("off")
+    axes[r_idx, 2].imshow(create_egg_overlay(it["img_rgb"], it["raw_gt"], color=(255, 220, 0))); axes[r_idx, 2].set_title(f"3. Where Raw WHITE Lands\\n{pol['polarity_label']}", fontsize=8.8, fontweight="bold"); axes[r_idx, 2].axis("off")
+    axes[r_idx, 3].imshow(it["gt_eval"], cmap="gray", vmin=0, vmax=255); axes[r_idx, 3].set_title(f"4. Eval GT (B&W)\\n{'INVERTED FIXED (255-raw)' if pol['is_inverted'] else 'Unchanged (White=Egg)'}", fontsize=8.8, color="navy", fontweight="bold"); axes[r_idx, 3].axis("off")
+    axes[r_idx, 4].imshow(create_egg_overlay(it["img_rgb"], it["gt_eval"], color=(0, 200, 255))); axes[r_idx, 4].set_title(f"5. Verified Eval GT Overlay\\nEggs={it['align']['gt_egg_count']} | {it['align']['status'][:22]}", fontsize=8.8, color="darkcyan", fontweight="bold"); axes[r_idx, 4].axis("off")
+
+plt.suptitle("Section 24A: Raw SAM 2 Mask Polarity Verification (Black & White) & Correction", fontsize=14, fontweight="bold")
+plt.tight_layout()
+plt.show()
+"""))
+
+    cells.append(code("""
+# ============================================================================
+# SECTION 24B: RECALCULATE IoU, DICE, PRECISION, RECALL (RAW vs CORRECTED GT)
+# & RERUN 4-IMAGE COMPARISON (UNCHANGED GRABCUT SETTINGS)
+# ============================================================================
+print("=== 3 & 4. RECALCULATED METRICS (RAW GT vs POLARITY-CORRECTED EVAL GT, UNCHANGED GRABCUT SETTINGS) ===")
+print(
+    f"{'Image':<16} | {'Inv?':>4} | {'Pipeline':<16} | "
+    f"{'Raw_IoU':>7} | {'Corr_IoU':>8} | {'Corr_Dice':>9} | {'Corr_Prec':>9} | {'Corr_Rec':>8} | {'SeedOv%':>7} | {'MatchedEgg_IoU'}"
+)
+print("-" * 126)
+
+for it in audit24_items:
+    pref = it["prefix"]
+    raw_gt = it["raw_gt"]
+    gt_eval = it["gt_eval"]
+    gt_single = it["align"]["matched_gt_mask"]
+    inv_str = "YES" if it["pol"]["is_inverted"] else "NO"
+
+    for pname, res_obj in [("Existing Sec22", it["res_old"]), ("FixedSeeds Sec23", it["res_new"])]:
+        pred = res_obj["final_mask"]
+        trimap = res_obj["gc_trimap"]
+
+        m_raw = compute_seg_metrics(pred, raw_gt)
+        m_cor = compute_seg_metrics(pred, gt_eval)
+        m_matched = compute_seg_metrics(pred, gt_single)
+        fg_seeds = trimap == cv2.GC_FGD
+        fg_cnt = int(np.sum(fg_seeds))
+        fg_ov = int(np.sum(fg_seeds & (gt_eval > 0)))
+        seed_prec = (fg_ov / float(fg_cnt) * 100.0) if fg_cnt > 0 else 0.0
+
+        print(
+            f"{pref:<16} | {inv_str:>4} | {pname:<16} | "
+            f"{m_raw['iou']:>7.4f} | {m_cor['iou']:>8.4f} | {m_cor['dice']:>9.4f} | "
+            f"{m_cor['precision']:>9.4f} | {m_cor['recall']:>8.4f} | {seed_prec:>6.1f}% | {m_matched['iou']:>14.4f}"
+        )
+    if it["res_aligned_cand"] is not None:
+        _pa = it["res_aligned_cand"]["final_mask"]
+        _ta = it["res_aligned_cand"]["gc_trimap"]
+        _ma = compute_seg_metrics(_pa, gt_eval)
+        _fg_s = _ta == cv2.GC_FGD
+        _sp_a = (float(np.sum(_fg_s & (gt_eval > 0))) / float(np.sum(_fg_s)) * 100.0) if np.any(_fg_s) else 0.0
+        print(
+            f"{pref:<16} | {inv_str:>4} | {'Fixed(SAM-Egg)':<16} | "
+            f"{compute_seg_metrics(_pa, raw_gt)['iou']:>7.4f} | {_ma['iou']:>8.4f} | {_ma['dice']:>9.4f} | "
+            f"{_ma['precision']:>9.4f} | {_ma['recall']:>8.4f} | {_sp_a:>6.1f}% | {compute_seg_metrics(_pa, gt_single)['iou']:>14.4f}"
+        )
+    print("-" * 126)
+
+# Visual 4-Image Rerun Comparison Against Corrected Evaluation Mask
+if "_colorize_gc_trimap" not in globals():
+    def _colorize_gc_trimap(gc_trimap):
+        vis = np.zeros((*gc_trimap.shape, 3), dtype=np.uint8)
+        vis[gc_trimap == cv2.GC_BGD] = [40, 20, 20]
+        vis[gc_trimap == cv2.GC_PR_BGD] = [245, 175, 45]
+        vis[gc_trimap == cv2.GC_PR_FGD] = [110, 200, 140]
+        vis[gc_trimap == cv2.GC_FGD] = [0, 255, 80]
+        return vis
+
+fig, axes = plt.subplots(len(audit24_items), 6, figsize=(26, 4.3 * len(audit24_items)))
+if len(audit24_items) == 1:
+    axes = axes[np.newaxis, :]
+
+for r_idx, it in enumerate(audit24_items):
+    gt_eval = it["gt_eval"]
+    m_old_c = compute_seg_metrics(it["res_old"]["final_mask"], gt_eval)
+    m_new_c = compute_seg_metrics(it["res_new"]["final_mask"], gt_eval)
+    tri_old = _colorize_gc_trimap(it["res_old"]["gc_trimap"])
+    tri_new = _colorize_gc_trimap(it["res_new"]["gc_trimap"])
+    ov_old = create_egg_overlay(it["img_rgb"], it["res_old"]["final_mask"], color=(255, 0, 0))
+    ov_new = create_egg_overlay(it["img_rgb"], it["res_new"]["final_mask"], color=(255, 0, 0))
+    err_new = create_boundary_error_map(it["img_rgb"], it["res_new"]["final_mask"], gt_eval, alpha=0.45)
+
+    axes[r_idx, 0].imshow(create_egg_overlay(it["img_rgb"], gt_eval, color=(0, 200, 255))); axes[r_idx, 0].set_title(f"{it['prefix']}\\nEval GT ({'Inverted Fixed' if it['pol']['is_inverted'] else 'Normal'})", fontsize=8.8, color="darkcyan", fontweight="bold"); axes[r_idx, 0].axis("off")
+    axes[r_idx, 1].imshow(tri_old); axes[r_idx, 1].set_title(f"Existing Seeds\\nFGD={int(np.sum(it['res_old']['gc_trimap']==cv2.GC_FGD)):,} px", fontsize=8.5, color="darkorange", fontweight="bold"); axes[r_idx, 1].axis("off")
+    axes[r_idx, 2].imshow(ov_old); axes[r_idx, 2].set_title(f"Existing GrabCut\\nIoU={m_old_c['iou']:.3f} Dice={m_old_c['dice']:.3f}", fontsize=8.5, color="navy", fontweight="bold"); axes[r_idx, 2].axis("off")
+    axes[r_idx, 3].imshow(tri_new); axes[r_idx, 3].set_title(f"Fixed Seeds (Step 3)\\nFGD={int(np.sum(it['res_new']['gc_trimap']==cv2.GC_FGD)):,} px", fontsize=8.5, color="darkgreen", fontweight="bold"); axes[r_idx, 3].axis("off")
+    axes[r_idx, 4].imshow(ov_new); axes[r_idx, 4].set_title(f"Fixed GrabCut (Same GC)\\nIoU={m_new_c['iou']:.3f} Dice={m_new_c['dice']:.3f}", fontsize=8.5, color="purple", fontweight="bold"); axes[r_idx, 4].axis("off")
+    axes[r_idx, 5].imshow(err_new); axes[r_idx, 5].set_title(f"Error vs Verified GT\\nPrec={m_new_c['precision']:.2f} Rec={m_new_c['recall']:.2f}", fontsize=8.5, color="darkred", fontweight="bold"); axes[r_idx, 5].axis("off")
+
+plt.suptitle("Section 24B: Rerun 4-Image Comparison (Corrected Eval Polarity + Unchanged GrabCut Settings)", fontsize=14, fontweight="bold")
+plt.tight_layout()
+plt.show()
+"""))
+
+    # =========================================================================
+    # SECTION 25: TASK 3 — HELD-OUT EVALUATION ON THE 32 EVAL IMAGES
+    # =========================================================================
+    cells.append(md("""
+---
+## 25. Task 3: Evaluation & Qualitative Analysis on Held-Out Eval Split (32 Images)
 
 Now we run our **HSV (Trial B)**, **LAB (Trial D)**, **`HSV + LAB + GrabCut` (Trial G)**, **`HSV + Canny + GrabCut` (Trial H)**, **`CLAHE -> HSV -> GrabCut` (Trial I)**, **`Exp C` (`HSV -> CC -> Validation -> Seed Refinement -> GrabCut`, No CLAHE)**, and (if validated in Phase 1) **`LAB + Gray + Canny -> Validation -> Seed Gen -> GrabCut`** once on the **32 strictly held-out Evaluation (`eval`) images**, treating Task 1 **SAM 2** masks as Ground Truth.
 
@@ -4949,10 +5251,10 @@ plt.show()
 """))
 
     # =========================================================================
-    # SECTION 25 & 26: TASK 4 PREVIEW & SUMMARY
+    # SECTION 26 & 27: TASK 4 PREVIEW & SUMMARY
     # =========================================================================
     cells.append(md("""
-### 25. Task 4: Video Tracking Architecture Preview
+### 26. Task 4: Video Tracking Architecture Preview
 For Task 4, the assigned YouTube video (`https://www.youtube.com/watch?v=Y4JyV94y2_A`) showcases spinning raw and boiled eggs.
 SAM 2 natively includes `SAM2VideoPredictor` with temporal memory attention to propagate masks across spinning video frames.
 """))
@@ -4964,12 +5266,12 @@ print("Task 4 ready to track individual eggs across the spinning video sequence!
 """))
 
     cells.append(md("""
-### 26. Summary & Assignment Roadmap
+### 27. Summary & Assignment Roadmap
 1. **Task 1 Completed**: Ground truth binary masks generated across all 160 images with SAM 2 (`sam2.1_hiera_large.pt`) + comparative study with Grounded-SAM 2 & Live SAM 3.
 2. **Leakage-Free 80:20 Split**: Clustered near-duplicate and same-scene images via dihedral dHash + `8×8×8` RGB histograms into `141` independent groups (`128` Dev / `32` Eval).
 3. **Task 2 Completed (`HSV + LAB`, Boundary Refinement & Seed Selection)**:
    - Kept **HSV** and **CIE LAB** as the two core approaches (archiving Random Walker variants to `archive/random_walker_experiments.py`).
-   - Audited the 10 worst Dev failures (Section 20), evaluated the 4-arm **HSV $\\to$ CC $\\to$ Candidate Validation $\\to$ Foreground Seed Refinement $\\to$ GrabCut** pipeline (Section 21), tested **LAB + Grayscale + Canny $\\to$ Egg Candidate Selection + Shape Validation $\\to$ Foreground Seed Generation $\\to$ GrabCut** (Section 22), and audited/fixed the 4-label GrabCut seed placement on `not_damaged_134`, `147`, `121`, and `95` (Section 23).
+   - Audited the 10 worst Dev failures (Section 20), evaluated the 4-arm **HSV $\\to$ CC $\\to$ Candidate Validation $\\to$ Foreground Seed Refinement $\\to$ GrabCut** pipeline (Section 21), tested **LAB + Grayscale + Canny $\\to$ Validation $\\to$ Seed Gen $\\to$ GrabCut** (Section 22), fixed 4-label GrabCut seed placement (`134`, `147`, `121`, `95` in Section 23), and verified SAM 2 mask polarity & intended-egg alignment (Section 24).
 4. **Task 3 Completed**: Quantitative & qualitative evaluation on the `32` held-out Eval images against SAM 2 Ground Truth.
 5. **Task 4 Next**: Run multi-egg tracking on the spinning egg YouTube video.
 """))

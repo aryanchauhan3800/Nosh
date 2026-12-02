@@ -1219,9 +1219,266 @@ plt.tight_layout()
 plt.show()
 """))
 
-    # Cell 14: Task 4 Video Tracking Architecture (Preview)
+    # =========================================================================
+    # TASK 2: IMPLEMENTATION OF LAB (CIE L*a*b* CLASSICAL IMAGE PROCESSING)
+    # =========================================================================
     cells.append(md("""
-### 14. Task 4: Video Tracking Architecture Preview
+---
+## 14. Task 2: Implementation of LAB (CIE $L^*a^*b^*$ Classical Image Processing)
+
+> **This section is the official implementation of CIE $L^*a^*b^*$ (LAB) classical egg segmentation for Task 2**, evaluated strictly on the **`128` Development (`dev`) images** and directly compared against our **HSV** implementation.
+
+### Why CIE $L^*a^*b^*$ Color Space?
+Unlike RGB or HSV, **CIE $L^*a^*b^*$** (`cv2.COLOR_RGB2LAB`) is **perceptually uniform** and isolates illumination from chromaticity:
+- **$L^*$** ($0\\text{–}255$): Perceptual lightness (decoupled from color hue).
+- **$a^*$** ($0\\text{–}255$, neutral = `128`): Green ($<128$) $\\leftrightarrow$ Red/Magenta ($>128$).
+- **$b^*$** ($0\\text{–}255$, neutral = `128`): Blue ($<128$) $\\leftrightarrow$ Yellow ($>128$).
+
+Measuring chromatic distance from neutral white/grey:
+$$\\Delta C = \\sqrt{(a^* - 128)^2 + (b^* - 128)^2}$$
+allows clean separation of neutral/cream eggshells (high $L^*$, low $\\Delta C$) from green leaves ($a^* \\ll 120$), warm skin/hands ($\\Delta C$ high), and dark shadows ($L^*$ low).
+
+We evaluate two progressive LAB trials on the 128 Dev images:
+- **LAB Trial C (Baseline Fixed $L^*$ & $\\Delta C$ Threshold)**: Fixed neutral chromaticity (`dC <= 14`) and lightness (`L >= 115`) + morphology.
+- **LAB Trial D (CLAHE + Adaptive Otsu on LAB Egg Salience + Shape Prior)**: Applies **CLAHE** on $L^*$ to normalize uneven shading across egg rims, computes an adaptive salience map $S_{\\text{LAB}} = \\text{clip}(L^*_{\\text{CLAHE}} - 2.0\\,\\Delta C, 0, 255)$, thresholds automatically with **Otsu's method**, and ranks contours via our Egg Shape Prior.
+"""))
+
+    cells.append(code("""
+# ============================================================================
+# THIS IS THE IMPLEMENTATION OF CIE L*a*b* (LAB) SEGMENTATION (TASK 2 - DEV SET)
+# ============================================================================
+import os
+import csv
+import cv2
+import numpy as np
+import matplotlib.pyplot as plt
+from tqdm.auto import tqdm
+
+def _select_egg_contour_lab(clean_mask, shape_hw):
+    \"\"\"Select best egg contour using area, solidity, circularity, and centrality priors.\"\"\"
+    h_img, w_img = shape_hw
+    total_px = h_img * w_img
+    contours, _ = cv2.findContours(clean_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    out_mask = np.zeros((h_img, w_img), dtype=np.uint8)
+    if not contours:
+        return out_mask
+
+    best_cnt = None
+    best_score = -1.0
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        area_frac = area / total_px
+        if area_frac < 0.015 or area_frac > 0.92:
+            continue
+        perim = cv2.arcLength(cnt, True)
+        if perim == 0:
+            continue
+        circularity = 4.0 * np.pi * (area / (perim ** 2))
+        hull = cv2.convexHull(cnt)
+        hull_area = cv2.contourArea(hull)
+        solidity = area / hull_area if hull_area > 0 else 0.0
+
+        M = cv2.moments(cnt)
+        if M["m00"] > 0:
+            cx, cy = M["m10"] / M["m00"], M["m01"] / M["m00"]
+        else:
+            cx, cy = w_img / 2.0, h_img / 2.0
+        center_dist = np.sqrt(((cx - w_img / 2.0) ** 2 + (cy - h_img / 2.0) ** 2)) / np.sqrt((w_img / 2.0) ** 2 + (h_img / 2.0) ** 2)
+        centrality = max(0.1, 1.0 - 0.5 * center_dist)
+
+        score = (solidity ** 1.5) * min(1.0, circularity / 0.75) * centrality * min(1.0, area_frac / 0.10)
+        if score > best_score:
+            best_score = score
+            best_cnt = cnt
+
+    if best_cnt is None:
+        best_cnt = max(contours, key=cv2.contourArea)
+    if cv2.contourArea(best_cnt) > 500:
+        cv2.drawContours(out_mask, [best_cnt], -1, 255, thickness=-1)
+    return out_mask
+
+# LAB Trial C: Fixed L* & Chromaticity Distance (Delta-C)
+def segment_egg_lab_baseline(image_rgb):
+    \"\"\"
+    LAB Trial C (Baseline):
+    - Gaussian blur (5x5) -> RGB to CIE LAB
+    - Fixed thresholds: L >= 115 and chroma distance dC <= 14.0
+    - Morphological Open (5x5) + Close (11x11) + largest contour
+    \"\"\"
+    blurred = cv2.GaussianBlur(image_rgb, (5, 5), 0)
+    lab = cv2.cvtColor(blurred, cv2.COLOR_RGB2LAB).astype(np.float32)
+    L, a, b = lab[..., 0], lab[..., 1], lab[..., 2]
+    dC = np.sqrt((a - 128.0) ** 2 + (b - 128.0) ** 2)
+
+    raw_mask = np.where((L >= 115.0) & (dC <= 14.0), 255, 0).astype(np.uint8)
+    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    clean = cv2.morphologyEx(raw_mask, cv2.MORPH_OPEN, k_open)
+    clean = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, k_close)
+
+    contours, _ = cv2.findContours(clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    out_mask = np.zeros(image_rgb.shape[:2], dtype=np.uint8)
+    if contours:
+        largest = max(contours, key=cv2.contourArea)
+        if cv2.contourArea(largest) > 500:
+            cv2.drawContours(out_mask, [largest], -1, 255, thickness=-1)
+    return out_mask, lab
+
+# LAB Trial D: CLAHE + Adaptive Otsu on LAB Salience + Egg Shape Prior
+def segment_egg_lab_refined(image_rgb):
+    \"\"\"
+    LAB Trial D (Refined CIE LAB Implementation):
+    1. Gaussian blur (5x5) -> RGB to CIE LAB.
+    2. CLAHE on L* channel (clipLimit=2.0, 8x8) to stabilize shading gradients.
+    3. Compute LAB Egg Salience: S_lab = clip(L_clahe - 2.0 * dC, 0, 255).
+    4. Adaptive Otsu thresholding on S_lab gated by (L >= 95 & dC <= 18.0).
+    5. Morphological Open (5x5) + Close (11x11) + Egg Shape Prior contour ranking.
+    \"\"\"
+    blurred = cv2.GaussianBlur(image_rgb, (5, 5), 0)
+    lab_u8 = cv2.cvtColor(blurred, cv2.COLOR_RGB2LAB)
+    L_u8, a_u8, b_u8 = cv2.split(lab_u8)
+
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    L_eq = clahe.apply(L_u8).astype(np.float32)
+
+    a_f = a_u8.astype(np.float32)
+    b_f = b_u8.astype(np.float32)
+    dC = np.sqrt((a_f - 128.0) ** 2 + (b_f - 128.0) ** 2)
+
+    salience = np.clip(L_eq - 2.0 * dC, 0.0, 255.0).astype(np.uint8)
+    _, otsu_mask = cv2.threshold(salience, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+
+    # Gate out dark shadows and strongly saturated backgrounds
+    valid_gate = ((L_u8 >= 95) & (dC <= 18.0)).astype(np.uint8) * 255
+    gated = cv2.bitwise_and(otsu_mask, valid_gate)
+
+    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    clean = cv2.morphologyEx(gated, cv2.MORPH_OPEN, k_open)
+    clean = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, k_close)
+
+    out_mask = _select_egg_contour_lab(clean, image_rgb.shape[:2])
+    return out_mask, salience
+
+print("LAB Trial C (Baseline) and LAB Trial D (CLAHE + Otsu + Shape Prior) ready!")
+"""))
+
+    cells.append(code("""
+# ============================================================================
+# RUN LAB EXPERIMENTS ON THE 128 DEV IMAGES & COMPARE AGAINST HSV
+# ============================================================================
+LAB_DIR = "lab_results"
+LAB_MASKS_DIR = os.path.join(LAB_DIR, "masks")
+LAB_OVERLAYS_DIR = os.path.join(LAB_DIR, "overlays")
+os.makedirs(LAB_MASKS_DIR, exist_ok=True)
+os.makedirs(LAB_OVERLAYS_DIR, exist_ok=True)
+
+trial_c_metrics = []
+trial_d_metrics = []
+lab_records = []
+
+hsv_by_name = {r["filename"]: r for r in hsv_records}
+
+for item in tqdm(dev_items, desc="Task 2 LAB Evaluation (128 Dev Images)"):
+    img_bgr = cv2.imread(item["image_path"])
+    img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+    gt_mask = cv2.imread(item["gt_mask_path"], cv2.IMREAD_GRAYSCALE)
+
+    # Trial C: Baseline Fixed LAB
+    pred_c, _ = segment_egg_lab_baseline(img_rgb)
+    m_c = compute_seg_metrics(pred_c, gt_mask)
+    trial_c_metrics.append(m_c)
+
+    # Trial D: Refined CLAHE + Otsu LAB
+    pred_d, _ = segment_egg_lab_refined(img_rgb)
+    m_d = compute_seg_metrics(pred_d, gt_mask)
+    trial_d_metrics.append(m_d)
+
+    stem = os.path.splitext(item["filename"])[0]
+    mask_out_path = os.path.join(LAB_MASKS_DIR, f"{stem}_lab_mask.png")
+    overlay_out_path = os.path.join(LAB_OVERLAYS_DIR, f"{stem}_lab_overlay.jpg")
+    cv2.imwrite(mask_out_path, pred_d)
+    overlay_rgb = create_egg_overlay(img_rgb, pred_d, color=(255, 0, 0))
+    cv2.imwrite(overlay_out_path, cv2.cvtColor(overlay_rgb, cv2.COLOR_RGB2BGR))
+
+    lab_records.append({
+        "filename": item["filename"],
+        "scene_group_id": item["scene_group_id"],
+        "trial_c_iou": round(m_c["iou"], 4),
+        "trial_d_iou": round(m_d["iou"], 4),
+        "trial_d_dice": round(m_d["dice"], 4),
+        "trial_d_precision": round(m_d["precision"], 4),
+        "trial_d_recall": round(m_d["recall"], 4),
+        "hsv_b_iou": hsv_by_name.get(item["filename"], {}).get("trial_b_iou", 0.0),
+        "lab_mask_path": mask_out_path,
+        "lab_overlay_path": overlay_out_path,
+    })
+
+lab_csv = os.path.join(LAB_DIR, "lab_dev_metrics.csv")
+with open(lab_csv, "w", newline="") as f:
+    writer = csv.DictWriter(f, fieldnames=list(lab_records[0].keys()))
+    writer.writeheader()
+    writer.writerows(lab_records)
+
+print("\\n--- TASK 2 COMBINED EXPERIMENT LOG: HSV vs. LAB (128 DEV IMAGES vs SAM 2 GT) ---")
+print(f"{'Classical Trial':<46} | {'Mean IoU':>8} | {'Mean Dice':>9} | {'Precision':>9} | {'Recall':>8}")
+print("-" * 91)
+print(f"{'Trial A: HSV Baseline (S<=65, V>=130)':<46} | {_avg(trial_a_metrics, 'iou'):>8.4f} | {_avg(trial_a_metrics, 'dice'):>9.4f} | {_avg(trial_a_metrics, 'precision'):>9.4f} | {_avg(trial_a_metrics, 'recall'):>8.4f}")
+print(f"{'Trial B: Refined Dual-HSV + Shape Prior':<46} | {_avg(trial_b_metrics, 'iou'):>8.4f} | {_avg(trial_b_metrics, 'dice'):>9.4f} | {_avg(trial_b_metrics, 'precision'):>9.4f} | {_avg(trial_b_metrics, 'recall'):>8.4f}")
+print(f"{'Trial C: LAB Baseline (L>=115, dC<=14)':<46} | {_avg(trial_c_metrics, 'iou'):>8.4f} | {_avg(trial_c_metrics, 'dice'):>9.4f} | {_avg(trial_c_metrics, 'precision'):>9.4f} | {_avg(trial_c_metrics, 'recall'):>8.4f}")
+print(f"{'Trial D: LAB CLAHE + Otsu + Shape Prior':<46} | {_avg(trial_d_metrics, 'iou'):>8.4f} | {_avg(trial_d_metrics, 'dice'):>9.4f} | {_avg(trial_d_metrics, 'precision'):>9.4f} | {_avg(trial_d_metrics, 'recall'):>8.4f}")
+print(f"Saved LAB Dev masks & metrics to {LAB_DIR}/")
+"""))
+
+    cells.append(md("""
+### 14.1 Visual Comparison: SAM 2 Ground Truth vs. HSV vs. LAB (Dev Split)
+Side-by-side visualization across Best, Median, and Challenging Dev samples showing **Real Image**, **SAM 2 GT**, **HSV Mask**, **LAB Mask**, and **LAB Red Overlay**.
+"""))
+
+    cells.append(code("""
+sorted_lab = sorted(lab_records, key=lambda r: r["trial_d_iou"], reverse=True)
+sample_picks_lab = [sorted_lab[0], sorted_lab[len(sorted_lab) // 2], sorted_lab[-1]]
+labels_lab = ["Best LAB Match", "Median LAB Match", "Challenging Failure Case"]
+
+fig, axes = plt.subplots(len(sample_picks_lab), 5, figsize=(21, 12))
+for row_idx, (rec, tag) in enumerate(zip(sample_picks_lab, labels_lab)):
+    fname = rec["filename"]
+    img_bgr = cv2.imread(summary_map[fname]["image_path"])
+    img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+    gt_mask = cv2.imread(summary_map[fname]["mask_path"], cv2.IMREAD_GRAYSCALE)
+    hsv_mask = cv2.imread(hsv_by_name[fname]["hsv_mask_path"], cv2.IMREAD_GRAYSCALE)
+    lab_mask = cv2.imread(rec["lab_mask_path"], cv2.IMREAD_GRAYSCALE)
+    lab_overlay = create_egg_overlay(img_rgb, lab_mask, color=(255, 0, 0))
+    short_f = fname.split("_jpg")[0]
+
+    axes[row_idx, 0].imshow(img_rgb)
+    axes[row_idx, 0].set_title(f"{tag}\\nReal: {short_f}", fontsize=9.5, fontweight="bold")
+    axes[row_idx, 0].axis("off")
+
+    axes[row_idx, 1].imshow(gt_mask, cmap="gray")
+    axes[row_idx, 1].set_title("SAM 2 Ground Truth", fontsize=9.5, fontweight="bold")
+    axes[row_idx, 1].axis("off")
+
+    axes[row_idx, 2].imshow(hsv_mask, cmap="gray")
+    axes[row_idx, 2].set_title(f"HSV Mask (IoU: {rec['hsv_b_iou']:.3f})", fontsize=9.5, color="navy", fontweight="bold")
+    axes[row_idx, 2].axis("off")
+
+    axes[row_idx, 3].imshow(lab_mask, cmap="gray")
+    axes[row_idx, 3].set_title(f"LAB Mask (IoU: {rec['trial_d_iou']:.3f})", fontsize=9.5, color="green", fontweight="bold")
+    axes[row_idx, 3].axis("off")
+
+    axes[row_idx, 4].imshow(lab_overlay)
+    axes[row_idx, 4].set_title(f"LAB Overlay (Dice: {rec['trial_d_dice']:.3f})", fontsize=9.5, color="darkred", fontweight="bold")
+    axes[row_idx, 4].axis("off")
+
+plt.suptitle("Task 2: HSV vs. CIE LAB Classical Segmentation (Dev Split vs. SAM 2 GT)", fontsize=14, fontweight="bold")
+plt.tight_layout()
+plt.show()
+"""))
+
+    # Cell 15: Task 4 Video Tracking Architecture (Preview)
+    cells.append(md("""
+### 15. Task 4: Video Tracking Architecture Preview
 For Task 4, the assigned YouTube video (`https://www.youtube.com/watch?v=Y4JyV94y2_A`) showcases spinning raw and boiled eggs.
 SAM 2 natively includes `SAM2VideoPredictor` with temporal memory attention to propagate masks across spinning video frames.
 """))
@@ -1232,12 +1489,12 @@ print("SAM 2 Video Predictor class verified:", SAM2VideoPredictor)
 print("Task 4 ready to track individual eggs across the spinning video sequence!")
 """))
 
-    # Cell 15: Summary & Roadmap
+    # Cell 16: Summary & Roadmap
     cells.append(md("""
-### 15. Summary & Assignment Roadmap
+### 16. Summary & Assignment Roadmap
 1. **Task 1 Completed**: Ground truth binary masks generated across all 160 images with verified IoU > 0.95.
 2. **Experiment Log Completed**: Documented Trial 1 (Uncorrected Baseline) $\\to$ Trial 3 (Refined SAM 2) $\\to$ Grounded-SAM 2 & Live SAM 3.
-3. **Task 2 HSV Implemented**: Implemented Baseline & Refined Dual-Range HSV classical segmentation strictly on the 128 Dev images.
+3. **Task 2 HSV & LAB Implemented**: Implemented & compared Baseline + Refined HSV (Trials A/B) and CIE $L^*a^*b^*$ (Trials C/D) strictly on the 128 Dev images.
 4. **Task 3 Roadmap**: Quantitative evaluation (Dice/F1, IoU, Precision, Recall) on the held-out 32 Eval images + Qualitative failure mode analysis.
 5. **Task 4 Roadmap**: Run egg tracking on the YouTube video using SAM 2 Video Predictor.
 """))

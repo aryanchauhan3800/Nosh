@@ -1476,9 +1476,283 @@ plt.tight_layout()
 plt.show()
 """))
 
-    # Cell 15: Task 4 Video Tracking Architecture (Preview)
+    # =========================================================================
+    # TASK 2: IMPLEMENTATION OF RANDOM WALKER (GRAPH-BASED SEGMENTATION)
+    # =========================================================================
     cells.append(md("""
-### 15. Task 4: Video Tracking Architecture Preview
+---
+## 15. Task 2: Implementation of Random Walker (Graph-Based Classical Segmentation)
+
+> **This section is the official implementation of the Random Walker algorithm (`skimage.segmentation.random_walker`) for Task 2**, evaluated strictly on the **`128` Development (`dev`) images** and compared directly against **HSV** and **CIE LAB**.
+
+### How Random Walker Works
+1. **Weighted Pixel Graph**: Each pixel is a node connected to its neighbors with edge weight:
+   $$w_{ij} = \\exp\\left(-\\beta \\,(I_i - I_j)^2\\right)$$
+   Uniform eggshell interiors have high diffusion weights ($w_{ij} \\approx 1$), while sharp egg-to-background boundaries have near-zero weights ($w_{ij} \\approx 0$).
+2. **Anisotropic Diffusion / Laplace Solver**: Given automatic seed markers (`1 = Background`, `2 = Foreground Egg`, `0 = Unlabeled`), a random walker starting at each unlabeled pixel has a probability $P(\\text{Egg})$ of reaching a Foreground seed before a Background seed—producing smooth, leak-resistant boundaries even across weak/shaded edges!
+3. **Two Documented Trials on the 128 Dev Images**:
+   - **Trial E (Random Walker Baseline — Geometric Center/Border Seeds)**: Places a small center disk as Foreground (`2`) and image borders as Background (`1`) on grayscale intensity (`beta=130`).
+   - **Trial F (Refined Random Walker — LAB Salience + Distance-Transform Seeds)**: Places Foreground (`2`) at the eroded distance-transform core of the LAB mask and Background (`1`) strictly in low-salience / high-chromaticity regions (protecting macro eggs that touch image borders!), solved on the `L* + LAB Salience` hybrid map (`beta=150`), followed by morphological cleanup and Egg Shape Prior contour selection.
+"""))
+
+    cells.append(code("""
+# ============================================================================
+# THIS IS THE IMPLEMENTATION OF RANDOM WALKER SEGMENTATION (TASK 2 - DEV SET)
+# ============================================================================
+import os
+import csv
+import cv2
+import numpy as np
+import matplotlib.pyplot as plt
+from tqdm.auto import tqdm
+
+try:
+    from skimage.segmentation import random_walker
+except ImportError:
+    !pip install -q --no-deps scikit-image
+    from skimage.segmentation import random_walker
+
+# Random Walker Trial E: Spatial Center/Border Baseline Seeds
+def segment_egg_rw_baseline(image_rgb, rw_size=160, beta=130):
+    \"\"\"
+    Random Walker Trial E (Baseline):
+    - Downsample grayscale to 160x160 for fast exact LU solve (mode='bf').
+    - Center disk (r=0.08*size) = Foreground (2); 5% outer border = Background (1).
+    \"\"\"
+    h_orig, w_orig = image_rgb.shape[:2]
+    gray = cv2.cvtColor(cv2.GaussianBlur(image_rgb, (5, 5), 0), cv2.COLOR_RGB2GRAY)
+    small = cv2.resize(gray, (rw_size, rw_size), interpolation=cv2.INTER_AREA).astype(np.float64) / 255.0
+
+    markers = np.zeros((rw_size, rw_size), dtype=np.int32)
+    margin = max(2, int(0.05 * rw_size))
+    markers[:margin, :] = 1
+    markers[-margin:, :] = 1
+    markers[:, :margin] = 1
+    markers[:, -margin:] = 1
+
+    yy, xx = np.ogrid[:rw_size, :rw_size]
+    cy, cx = rw_size // 2, rw_size // 2
+    fg_disk = ((yy - cy) ** 2 + (xx - cx) ** 2) <= (int(0.08 * rw_size) ** 2)
+    markers[fg_disk] = 2
+
+    labels = random_walker(small, markers, beta=beta, mode="bf")
+    mask_small = (labels == 2).astype(np.uint8) * 255
+    mask_full = cv2.resize(mask_small, (w_orig, h_orig), interpolation=cv2.INTER_NEAREST)
+
+    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    clean = cv2.morphologyEx(mask_full, cv2.MORPH_OPEN, k_open)
+    contours, _ = cv2.findContours(clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    out_mask = np.zeros((h_orig, w_orig), dtype=np.uint8)
+    if contours:
+        largest = max(contours, key=cv2.contourArea)
+        if cv2.contourArea(largest) > 500:
+            cv2.drawContours(out_mask, [largest], -1, 255, thickness=-1)
+    return out_mask, markers
+
+# Random Walker Trial F: Refined LAB-Salience + Distance-Transform Automatic Seeds
+def segment_egg_rw_refined(image_rgb, rw_size=160, beta=150):
+    \"\"\"
+    Random Walker Trial F (Refined Implementation):
+    1. Build CLAHE L* + LAB Salience hybrid feature map at 160x160.
+    2. Compute initial LAB Otsu mask -> Euclidean Distance Transform core -> Sure FG seeds (2).
+    3. Place Sure BG seeds (1) ONLY in confident non-egg regions (low salience / dark / high chroma)
+       so macro eggs touching the frame border are never killed by blind border seeds.
+    4. Solve Random Walker (mode='bf') -> morphological refinement -> Egg Shape Prior selection.
+    \"\"\"
+    h_orig, w_orig = image_rgb.shape[:2]
+    blurred = cv2.GaussianBlur(image_rgb, (5, 5), 0)
+    lab_u8 = cv2.cvtColor(blurred, cv2.COLOR_RGB2LAB)
+    L_u8, a_u8, b_u8 = cv2.split(lab_u8)
+
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    L_eq = clahe.apply(L_u8).astype(np.float32)
+    dC = np.sqrt((a_u8.astype(np.float32) - 128.0) ** 2 + (b_u8.astype(np.float32) - 128.0) ** 2)
+    salience = np.clip(L_eq - 2.0 * dC, 0.0, 255.0).astype(np.uint8)
+
+    # Hybrid diffusion field (balances lightness boundaries and chromatic rejection)
+    hybrid = np.clip(0.5 * L_eq + 0.5 * salience.astype(np.float32), 0.0, 255.0)
+    small_field = cv2.resize(hybrid, (rw_size, rw_size), interpolation=cv2.INTER_AREA).astype(np.float64) / 255.0
+    small_sal = cv2.resize(salience, (rw_size, rw_size), interpolation=cv2.INTER_AREA)
+    small_L = cv2.resize(L_u8, (rw_size, rw_size), interpolation=cv2.INTER_AREA)
+    small_dC = cv2.resize(dC, (rw_size, rw_size), interpolation=cv2.INTER_AREA)
+
+    # Initial LAB Otsu mask to extract Distance Transform sure-foreground core
+    otsu_val, init_otsu = cv2.threshold(small_sal, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    valid_init = cv2.bitwise_and(init_otsu, ((small_L >= 95) & (small_dC <= 18.0)).astype(np.uint8) * 255)
+    valid_init = cv2.morphologyEx(valid_init, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+
+    markers = np.zeros((rw_size, rw_size), dtype=np.int32)
+
+    # Background seeds (1): confidently dark, high-chroma, or well below Otsu threshold
+    bg_mask = (small_L < 75) | (small_dC > 22.0) | (small_sal < max(30.0, 0.55 * otsu_val))
+    markers[bg_mask] = 1
+
+    # Foreground seeds (2): eroded distance-transform interior core of top egg candidate
+    contours_init, _ = cv2.findContours(valid_init, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    fg_placed = False
+    if contours_init:
+        best_init = max(contours_init, key=cv2.contourArea)
+        if cv2.contourArea(best_init) > 40:
+            fg_comp = np.zeros((rw_size, rw_size), dtype=np.uint8)
+            cv2.drawContours(fg_comp, [best_init], -1, 255, thickness=-1)
+            dist = cv2.distanceTransform(fg_comp, cv2.DIST_L2, 5)
+            max_d = float(dist.max())
+            if max_d > 2.0:
+                fg_core = dist >= (0.45 * max_d)
+                markers[fg_core] = 2
+                fg_placed = bool(np.any(fg_core))
+
+    if not fg_placed:
+        yy, xx = np.ogrid[:rw_size, :rw_size]
+        cy, cx = rw_size // 2, rw_size // 2
+        markers[((yy - cy) ** 2 + (xx - cx) ** 2) <= (int(0.08 * rw_size) ** 2)] = 2
+
+    # Ensure both classes exist before solving Laplace system
+    if not np.any(markers == 1):
+        markers[0, :] = 1
+        markers[-1, :] = 1
+    if not np.any(markers == 2):
+        markers[rw_size // 2, rw_size // 2] = 2
+
+    labels = random_walker(small_field, markers, beta=beta, mode="bf")
+    mask_small = (labels == 2).astype(np.uint8) * 255
+    mask_full = cv2.resize(mask_small, (w_orig, h_orig), interpolation=cv2.INTER_NEAREST)
+
+    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    clean = cv2.morphologyEx(mask_full, cv2.MORPH_OPEN, k_open)
+    clean = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, k_close)
+
+    out_mask = _select_egg_contour_lab(clean, (h_orig, w_orig))
+    return out_mask, markers
+
+print("Random Walker Trial E (Baseline) and Trial F (Refined LAB-Seeded) ready!")
+"""))
+
+    cells.append(code("""
+# ============================================================================
+# RUN RANDOM WALKER EXPERIMENTS ON THE 128 DEV IMAGES & COMPARE ALL METHODS
+# ============================================================================
+RW_DIR = "random_walker_results"
+RW_MASKS_DIR = os.path.join(RW_DIR, "masks")
+RW_OVERLAYS_DIR = os.path.join(RW_DIR, "overlays")
+os.makedirs(RW_MASKS_DIR, exist_ok=True)
+os.makedirs(RW_OVERLAYS_DIR, exist_ok=True)
+
+trial_e_metrics = []
+trial_f_metrics = []
+rw_records = []
+
+lab_by_name = {r["filename"]: r for r in lab_records}
+
+for item in tqdm(dev_items, desc="Task 2 Random Walker (128 Dev Images)"):
+    img_bgr = cv2.imread(item["image_path"])
+    img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+    gt_mask = cv2.imread(item["gt_mask_path"], cv2.IMREAD_GRAYSCALE)
+
+    # Trial E: Baseline Geometric-Seeded Random Walker
+    pred_e, _ = segment_egg_rw_baseline(img_rgb)
+    m_e = compute_seg_metrics(pred_e, gt_mask)
+    trial_e_metrics.append(m_e)
+
+    # Trial F: Refined LAB-Seeded Random Walker
+    pred_f, markers_f = segment_egg_rw_refined(img_rgb)
+    m_f = compute_seg_metrics(pred_f, gt_mask)
+    trial_f_metrics.append(m_f)
+
+    stem = os.path.splitext(item["filename"])[0]
+    mask_out_path = os.path.join(RW_MASKS_DIR, f"{stem}_rw_mask.png")
+    overlay_out_path = os.path.join(RW_OVERLAYS_DIR, f"{stem}_rw_overlay.jpg")
+    cv2.imwrite(mask_out_path, pred_f)
+    overlay_rgb = create_egg_overlay(img_rgb, pred_f, color=(255, 0, 0))
+    cv2.imwrite(overlay_out_path, cv2.cvtColor(overlay_rgb, cv2.COLOR_RGB2BGR))
+
+    rw_records.append({
+        "filename": item["filename"],
+        "scene_group_id": item["scene_group_id"],
+        "trial_e_iou": round(m_e["iou"], 4),
+        "trial_f_iou": round(m_f["iou"], 4),
+        "trial_f_dice": round(m_f["dice"], 4),
+        "trial_f_precision": round(m_f["precision"], 4),
+        "trial_f_recall": round(m_f["recall"], 4),
+        "hsv_b_iou": hsv_by_name.get(item["filename"], {}).get("trial_b_iou", 0.0),
+        "lab_d_iou": lab_by_name.get(item["filename"], {}).get("trial_d_iou", 0.0),
+        "rw_mask_path": mask_out_path,
+        "rw_overlay_path": overlay_out_path,
+    })
+
+rw_csv = os.path.join(RW_DIR, "random_walker_dev_metrics.csv")
+with open(rw_csv, "w", newline="") as f:
+    writer = csv.DictWriter(f, fieldnames=list(rw_records[0].keys()))
+    writer.writeheader()
+    writer.writerows(rw_records)
+
+print("\\n--- TASK 2 COMPLETE EXPERIMENT LOG: HSV vs. LAB vs. RANDOM WALKER (128 DEV IMAGES) ---")
+print(f"{'Classical Trial':<50} | {'Mean IoU':>8} | {'Mean Dice':>9} | {'Precision':>9} | {'Recall':>8}")
+print("-" * 95)
+print(f"{'Trial A: HSV Baseline (S<=65, V>=130)':<50} | {_avg(trial_a_metrics, 'iou'):>8.4f} | {_avg(trial_a_metrics, 'dice'):>9.4f} | {_avg(trial_a_metrics, 'precision'):>9.4f} | {_avg(trial_a_metrics, 'recall'):>8.4f}")
+print(f"{'Trial B: Refined Dual-HSV + Shape Prior':<50} | {_avg(trial_b_metrics, 'iou'):>8.4f} | {_avg(trial_b_metrics, 'dice'):>9.4f} | {_avg(trial_b_metrics, 'precision'):>9.4f} | {_avg(trial_b_metrics, 'recall'):>8.4f}")
+print(f"{'Trial C: LAB Baseline (L>=115, dC<=14)':<50} | {_avg(trial_c_metrics, 'iou'):>8.4f} | {_avg(trial_c_metrics, 'dice'):>9.4f} | {_avg(trial_c_metrics, 'precision'):>9.4f} | {_avg(trial_c_metrics, 'recall'):>8.4f}")
+print(f"{'Trial D: LAB CLAHE + Otsu + Shape Prior':<50} | {_avg(trial_d_metrics, 'iou'):>8.4f} | {_avg(trial_d_metrics, 'dice'):>9.4f} | {_avg(trial_d_metrics, 'precision'):>9.4f} | {_avg(trial_d_metrics, 'recall'):>8.4f}")
+print(f"{'Trial E: Random Walker (Geometric Center/Border)':<50} | {_avg(trial_e_metrics, 'iou'):>8.4f} | {_avg(trial_e_metrics, 'dice'):>9.4f} | {_avg(trial_e_metrics, 'precision'):>9.4f} | {_avg(trial_e_metrics, 'recall'):>8.4f}")
+print(f"{'Trial F: Random Walker (LAB + DistTrans Seeds)':<50} | {_avg(trial_f_metrics, 'iou'):>8.4f} | {_avg(trial_f_metrics, 'dice'):>9.4f} | {_avg(trial_f_metrics, 'precision'):>9.4f} | {_avg(trial_f_metrics, 'recall'):>8.4f}")
+print(f"Saved Random Walker Dev masks & metrics to {RW_DIR}/")
+"""))
+
+    cells.append(md("""
+### 15.1 Visual Inspection: Random Walker Seeds, Mask, and Comparison (Dev Split)
+Shows **Real Image**, **SAM 2 GT**, **Auto Seeds (`Green=Egg`, `Red=BG`)**, **Random Walker Mask**, and **Random Walker Red Overlay**.
+"""))
+
+    cells.append(code("""
+sorted_rw = sorted(rw_records, key=lambda r: r["trial_f_iou"], reverse=True)
+sample_picks_rw = [sorted_rw[0], sorted_rw[len(sorted_rw) // 2], sorted_rw[-1]]
+labels_rw = ["Best Random Walker", "Median Random Walker", "Challenging Failure Case"]
+
+fig, axes = plt.subplots(len(sample_picks_rw), 5, figsize=(21, 12))
+for row_idx, (rec, tag) in enumerate(zip(sample_picks_rw, labels_rw)):
+    fname = rec["filename"]
+    img_bgr = cv2.imread(summary_map[fname]["image_path"])
+    img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+    gt_mask = cv2.imread(summary_map[fname]["mask_path"], cv2.IMREAD_GRAYSCALE)
+    rw_mask, rw_markers = segment_egg_rw_refined(img_rgb)
+    rw_overlay = create_egg_overlay(img_rgb, rw_mask, color=(255, 0, 0))
+    short_f = fname.split("_jpg")[0]
+
+    # Visualize automatic seeds overlaid on real image
+    markers_up = cv2.resize(rw_markers.astype(np.uint8), (img_rgb.shape[1], img_rgb.shape[0]), interpolation=cv2.INTER_NEAREST)
+    seed_vis = img_rgb.copy()
+    seed_vis[markers_up == 1] = np.clip(seed_vis[markers_up == 1] * 0.4 + np.array([220, 40, 40]) * 0.6, 0, 255).astype(np.uint8)
+    seed_vis[markers_up == 2] = np.clip(seed_vis[markers_up == 2] * 0.3 + np.array([0, 230, 80]) * 0.7, 0, 255).astype(np.uint8)
+
+    axes[row_idx, 0].imshow(img_rgb)
+    axes[row_idx, 0].set_title(f"{tag}\\nReal: {short_f}", fontsize=9.5, fontweight="bold")
+    axes[row_idx, 0].axis("off")
+
+    axes[row_idx, 1].imshow(gt_mask, cmap="gray")
+    axes[row_idx, 1].set_title("SAM 2 Ground Truth", fontsize=9.5, fontweight="bold")
+    axes[row_idx, 1].axis("off")
+
+    axes[row_idx, 2].imshow(seed_vis)
+    axes[row_idx, 2].set_title("Auto Seeds (Green=FG, Red=BG)", fontsize=9.5, color="darkgreen", fontweight="bold")
+    axes[row_idx, 2].axis("off")
+
+    axes[row_idx, 3].imshow(rw_mask, cmap="gray")
+    axes[row_idx, 3].set_title(f"RW Pred Mask (IoU: {rec['trial_f_iou']:.3f})", fontsize=9.5, color="navy", fontweight="bold")
+    axes[row_idx, 3].axis("off")
+
+    axes[row_idx, 4].imshow(rw_overlay)
+    axes[row_idx, 4].set_title(f"RW Red Overlay (Dice: {rec['trial_f_dice']:.3f})", fontsize=9.5, color="darkred", fontweight="bold")
+    axes[row_idx, 4].axis("off")
+
+plt.suptitle("Task 2: Implementation of Random Walker Segmentation (Dev Split vs. SAM 2 GT)", fontsize=14, fontweight="bold")
+plt.tight_layout()
+plt.show()
+"""))
+
+    # Cell 16: Task 4 Video Tracking Architecture (Preview)
+    cells.append(md("""
+### 16. Task 4: Video Tracking Architecture Preview
 For Task 4, the assigned YouTube video (`https://www.youtube.com/watch?v=Y4JyV94y2_A`) showcases spinning raw and boiled eggs.
 SAM 2 natively includes `SAM2VideoPredictor` with temporal memory attention to propagate masks across spinning video frames.
 """))
@@ -1489,12 +1763,12 @@ print("SAM 2 Video Predictor class verified:", SAM2VideoPredictor)
 print("Task 4 ready to track individual eggs across the spinning video sequence!")
 """))
 
-    # Cell 16: Summary & Roadmap
+    # Cell 17: Summary & Roadmap
     cells.append(md("""
-### 16. Summary & Assignment Roadmap
+### 17. Summary & Assignment Roadmap
 1. **Task 1 Completed**: Ground truth binary masks generated across all 160 images with verified IoU > 0.95.
 2. **Experiment Log Completed**: Documented Trial 1 (Uncorrected Baseline) $\\to$ Trial 3 (Refined SAM 2) $\\to$ Grounded-SAM 2 & Live SAM 3.
-3. **Task 2 HSV & LAB Implemented**: Implemented & compared Baseline + Refined HSV (Trials A/B) and CIE $L^*a^*b^*$ (Trials C/D) strictly on the 128 Dev images.
+3. **Task 2 Classical Methods Implemented**: Implemented & compared **HSV** (Trials A/B), **CIE $L^*a^*b^*$** (Trials C/D), and **Random Walker** (Trials E/F) strictly on the 128 Dev images.
 4. **Task 3 Roadmap**: Quantitative evaluation (Dice/F1, IoU, Precision, Recall) on the held-out 32 Eval images + Qualitative failure mode analysis.
 5. **Task 4 Roadmap**: Run egg tracking on the YouTube video using SAM 2 Video Predictor.
 """))

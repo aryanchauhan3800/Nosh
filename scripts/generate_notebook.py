@@ -2303,10 +2303,84 @@ For each of the 10 failure cases, we measure **exact image-level signals** to is
 # FORENSIC FAILURE ANALYSIS: 10 WORST-PERFORMING IMAGES ON THE 128 DEV SPLIT
 # (Algorithm kept 100% unchanged; pure diagnostic measurement & taxonomy)
 # ============================================================================
-worst10_recs = sorted(chg_dev_records, key=lambda r: r["clahe_hsv_gc_iou"])[:10]
-lab_lookup = {r["filename"]: r for r in lab_records} if "lab_records" in globals() else {}
-hc_lookup = {r["filename"]: r for r in hc_dev_records} if "hc_dev_records" in globals() else {}
-b_lookup = {r["filename"]: r for r in boundary_dev_records} if "boundary_dev_records" in globals() else {}
+import os, csv, cv2, numpy as np, matplotlib.pyplot as plt
+from collections import Counter
+
+CLAHE_HSV_GC_DIR = globals().get("CLAHE_HSV_GC_DIR", "clahe_hsv_grabcut_results")
+os.makedirs(CLAHE_HSV_GC_DIR, exist_ok=True)
+
+def _load_csv_lookup(csv_path):
+    if not os.path.exists(csv_path):
+        return {}
+    out = {}
+    with open(csv_path, "r", newline="") as f:
+        for row in csv.DictReader(f):
+            out[row["filename"]] = row
+    return out
+
+if "_colorize_gc_trimap" not in globals():
+    def _colorize_gc_trimap(gc_trimap):
+        vis = np.zeros((*gc_trimap.shape, 3), dtype=np.uint8)
+        vis[gc_trimap == cv2.GC_BGD] = [40, 20, 20]
+        vis[gc_trimap == cv2.GC_PR_BGD] = [245, 175, 45]
+        vis[gc_trimap == cv2.GC_PR_FGD] = [110, 200, 140]
+        vis[gc_trimap == cv2.GC_FGD] = [0, 255, 80]
+        return vis
+
+if "_draw_sam_vs_pred_contours" not in globals():
+    def _draw_sam_vs_pred_contours(image_rgb, pred_mask, sam_mask):
+        vis = create_boundary_error_map(image_rgb, pred_mask, sam_mask, alpha=0.35)
+        sam_cnts, _ = cv2.findContours((sam_mask > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        pred_cnts, _ = cv2.findContours((pred_mask > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(vis, sam_cnts, -1, (0, 255, 255), 2)
+        cv2.drawContours(vis, pred_cnts, -1, (255, 60, 60), 2)
+        return vis
+
+if "hsv_by_name" not in globals():
+    if "hsv_records" in globals():
+        hsv_by_name = {r["filename"]: r for r in hsv_records}
+    else:
+        hsv_by_name = _load_csv_lookup("hsv_results/hsv_dev_metrics.csv")
+
+if "chg_dev_records" not in globals():
+    _chg_csv_path = os.path.join(CLAHE_HSV_GC_DIR, "clahe_hsv_gc_dev_metrics.csv")
+    if os.path.exists(_chg_csv_path):
+        chg_dev_records = []
+        with open(_chg_csv_path, "r", newline="") as _f:
+            for _row in csv.DictReader(_f):
+                for _k in ["hsv_iou", "clahe_hsv_iou", "clahe_hsv_gc_iou", "clahe_hsv_gc_dice", "clahe_hsv_gc_bf1", "area_ratio_vs_sam2"]:
+                    if _k in _row and _row[_k] != "":
+                        _row[_k] = float(_row[_k])
+                chg_dev_records.append(_row)
+        print(f"Loaded {len(chg_dev_records)} Dev records from {_chg_csv_path}")
+    elif "dev_items" in globals() and "segment_egg_clahe_hsv_grabcut" in globals():
+        print("`chg_dev_records` not in memory; evaluating Section 19 CLAHE -> HSV -> GrabCut on 128 Dev images now...")
+        chg_dev_records = []
+        for _item in tqdm(dev_items, desc="Evaluating 128 Dev Images for Failure Analysis"):
+            _fn = _item["filename"]
+            _img = cv2.cvtColor(cv2.imread(_item["image_path"]), cv2.COLOR_BGR2RGB)
+            _gt = cv2.imread(_item["gt_mask_path"], cv2.IMREAD_GRAYSCALE)
+            _pi, _, _pi0, _ = segment_egg_clahe_hsv_grabcut(_img)
+            _mi0 = compute_seg_metrics(_pi0, _gt)
+            _mi = compute_seg_metrics(_pi, _gt)
+            _bf1 = compute_boundary_f1(_pi, _gt, tol=3)
+            _hsv_iou = float(hsv_by_name[_fn]["trial_b_iou"]) if _fn in hsv_by_name else float(compute_seg_metrics(segment_egg_hsv_refined(_img)[0], _gt)["iou"])
+            chg_dev_records.append({
+                "filename": _fn,
+                "hsv_iou": _hsv_iou,
+                "clahe_hsv_iou": round(float(_mi0["iou"]), 4),
+                "clahe_hsv_gc_iou": round(float(_mi["iou"]), 4),
+                "clahe_hsv_gc_dice": round(float(_mi["dice"]), 4),
+                "clahe_hsv_gc_bf1": round(float(_bf1), 4),
+                "area_ratio_vs_sam2": round(float(np.sum(_pi > 0)) / max(1, int(np.sum(_gt > 0))), 4),
+            })
+    else:
+        raise RuntimeError("Section 19 / Dev split data not loaded in this kernel. Please run earlier notebook cells (Setup, Split, Sections 13-19) first.")
+
+worst10_recs = sorted(chg_dev_records, key=lambda r: float(r["clahe_hsv_gc_iou"]))[:10]
+lab_lookup = {r["filename"]: r for r in lab_records} if "lab_records" in globals() else _load_csv_lookup("lab_results/lab_dev_metrics.csv")
+hc_lookup = {r["filename"]: r for r in hc_dev_records} if "hc_dev_records" in globals() else _load_csv_lookup("hsv_canny_grabcut_results/hsv_canny_gc_dev_metrics.csv")
+b_lookup = {r["filename"]: r for r in boundary_dev_records} if "boundary_dev_records" in globals() else _load_csv_lookup("hsv_lab_boundary_results/boundary_dev_metrics.csv")
 
 def _raw_clahe_hsv_pixel_mask(clahe_rgb):
     \"\"\"Exact dual-range HSV pixel threshold BEFORE Egg Shape contour selection (for diagnosis).\"\"\"
@@ -2368,7 +2442,7 @@ def _diagnose_dev_failure(fname, img_rgb, gt_mask, pred_mask, clahe_rgb, clahe_h
 
     m_i0 = compute_seg_metrics(clahe_hsv_mask, gt_mask)
     m_i = compute_seg_metrics(pred_mask, gt_mask)
-    raw_hsv_iou = float(hsv_by_name[fname]["trial_b_iou"])
+    raw_hsv_iou = float(hsv_by_name[fname]["trial_b_iou"]) if fname in hsv_by_name else float(compute_seg_metrics(segment_egg_hsv_refined(img_rgb)[0], gt_mask)["iou"])
     clahe_hsv_iou = float(m_i0["iou"])
     final_iou = float(m_i["iou"])
     delta_clahe = clahe_hsv_iou - raw_hsv_iou
@@ -2480,7 +2554,8 @@ for c_name, cnt in cause_counts.most_common():
 
 print("\\nPer-Image Diagnostic Findings:")
 for d in failure_diagnostics:
-    best_alt = max([("Raw HSV", d["raw_hsv_iou"]), ("LAB", d["lab_iou"]), ("HSV+LAB+GC", d["hsv_lab_gc_iou"]), ("HSV+Canny+GC", d["hsv_canny_gc_iou"])], key=lambda x: x[1])
+    _alts = [(k, v) for k, v in [("Raw HSV", d["raw_hsv_iou"]), ("LAB", d["lab_iou"]), ("HSV+LAB+GC", d["hsv_lab_gc_iou"]), ("HSV+Canny+GC", d["hsv_canny_gc_iou"])] if not np.isnan(v)]
+    best_alt = max(_alts, key=lambda x: x[1]) if _alts else ("N/A", float("nan"))
     print(f"[#{d['rank']:02d}] {d['filename']} (Final IoU={d['final_iou']:.3f}, Dice={d['final_dice']:.3f}) -> {d['primary_cause']}")
     print(f"      Why: {d['explanation']}")
     print(f"      Cross-check: Best alternative baseline on this image was {best_alt[0]} (IoU={best_alt[1]:.3f}).")

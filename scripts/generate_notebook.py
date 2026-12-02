@@ -1750,9 +1750,254 @@ plt.tight_layout()
 plt.show()
 """))
 
-    # Cell 16: Task 4 Video Tracking Architecture (Preview)
+    # =========================================================================
+    # TASK 2 (CONTROLLED EXPERIMENT): COMBINED LAB + RANDOM WALKER SEGMENTATION
+    # =========================================================================
     cells.append(md("""
-### 16. Task 4: Video Tracking Architecture Preview
+---
+## 16. Controlled Experiment: Combined LAB + Random Walker Segmentation
+
+> **Objective:** Investigate whether CIE LAB colour-space thresholding provides superior foreground (`label = 1`) and background (`label = 2`) seeds for Random Walker compared to geometric seeds, **without applying any final morphological cleanup or shape constraints**.
+
+### Controlled Experimental Design
+To ensure a strictly fair comparison against our standalone baselines (**HSV Trial A**, **LAB Trial C**, and **Standalone Random Walker Trial E**) on the **`128` Development (`dev`) images**:
+1. **Step 1 — Load Original Image**: Preserve original RGB/BGR image from `dev_items`.
+2. **Step 2 — Convert to CIE LAB**: Use `cv2.cvtColor(..., cv2.COLOR_BGR2LAB)` / `cv2.COLOR_RGB2LAB`.
+3. **Step 3 — Generate LAB Threshold Mask**: Apply exact LAB baseline parameters (`L >= 115.0` and `dC <= 14.0`).
+4. **Step 4 — Generate Non-Overlapping Seeds** *(morphology/distance used strictly for seed creation only)*:
+   - **Foreground (`label = 1`)**: Confidently interior pixels via morphological erosion (`7×7` ellipse) of the LAB mask (distance-transform fallback if erosion is empty).
+   - **Background (`label = 2`)**: Confidently exterior pixels strictly outside the dilated LAB mask (`13×13` ellipse dilation).
+   - **Unknown (`label = 0`)**: Uncertain boundary transition band between Foreground (`1`) and Background (`2`).
+5. **Step 5 — Apply Random Walker**: Run `skimage.segmentation.random_walker` on the exact same `160×160` normalized grayscale image with `beta=130, mode="bf"` (identical to Standalone Random Walker Trial E). **No post-RW morphology or shape filtering is applied.**
+6. **Step 6 — Binary Output**: `labels == 1` $\\to$ `255` (egg), otherwise `0` (background).
+"""))
+
+    cells.append(code("""
+# ============================================================================
+# CONTROLLED EXPERIMENT: LAB + RANDOM WALKER (NO FINAL MORPHOLOGY / SHAPE)
+# ============================================================================
+import os
+import csv
+import cv2
+import numpy as np
+import matplotlib.pyplot as plt
+from tqdm.auto import tqdm
+from skimage.segmentation import random_walker
+
+def segment_egg_lab_plus_rw(image_bgr, rw_size=160, beta=130):
+    \"\"\"
+    Controlled LAB + Random Walker Pipeline (Steps 1-6):
+    - Step 1: Preserve original RGB for grayscale diffusion & visualization.
+    - Step 2: Convert BGR -> CIE LAB via OpenCV.
+    - Step 3: Generate raw LAB threshold mask using baseline parameters (L >= 115, dC <= 14).
+    - Step 4: Generate disjoint FG (1), BG (2), and Unknown (0) seeds via erosion/dilation.
+    - Step 5: Run Random Walker on 160x160 grayscale (identical to Standalone RW Trial E).
+    - Step 6: Convert labels == 1 to binary mask (255=Egg, 0=BG) with NO final morphology/shape filter.
+    \"\"\"
+    h_orig, w_orig = image_bgr.shape[:2]
+
+    # Step 1 & 2: Convert BGR -> CIE LAB (matching standalone LAB baseline blur + thresholds)
+    image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+    blurred_bgr = cv2.GaussianBlur(image_bgr, (5, 5), 0)
+    lab = cv2.cvtColor(blurred_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    L, a, b = lab[..., 0], lab[..., 1], lab[..., 2]
+    dC = np.sqrt((a - 128.0) ** 2 + (b - 128.0) ** 2)
+
+    # Step 3: Raw LAB Threshold Mask (same parameters as standalone LAB Trial C)
+    lab_mask_full = np.where((L >= 115.0) & (dC <= 14.0), 255, 0).astype(np.uint8)
+
+    # Step 4: Generate Random Walker Seeds at rw_size x rw_size (1=FG, 2=BG, 0=Unknown)
+    lab_small = cv2.resize(lab_mask_full, (rw_size, rw_size), interpolation=cv2.INTER_NEAREST)
+    k_erode = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    k_dilate = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+
+    fg_seeds = cv2.erode(lab_small, k_erode) > 0
+    if not np.any(fg_seeds):
+        # Distance-based seed fallback strictly for seed creation when object is thin/small
+        if np.any(lab_small > 0):
+            dist = cv2.distanceTransform((lab_small > 0).astype(np.uint8), cv2.DIST_L2, 5)
+            fg_seeds = dist >= (0.5 * float(dist.max()))
+        else:
+            fg_seeds[rw_size // 2, rw_size // 2] = True
+
+    dilated_lab = cv2.dilate(lab_small, k_dilate) > 0
+    bg_seeds = (~dilated_lab) & (~fg_seeds)
+    if not np.any(bg_seeds):
+        # If LAB mask fills entire frame, seed lowest-L border corner as BG to keep Laplace system valid
+        L_small = cv2.resize(L, (rw_size, rw_size), interpolation=cv2.INTER_AREA)
+        border_mask = np.zeros((rw_size, rw_size), dtype=bool)
+        border_mask[0, :] = border_mask[-1, :] = border_mask[:, 0] = border_mask[:, -1] = True
+        border_candidates = border_mask & (~fg_seeds)
+        if np.any(border_candidates):
+            min_idx = np.argmin(np.where(border_candidates, L_small, 1e9))
+            bg_seeds.flat[min_idx] = True
+        else:
+            bg_seeds[0, 0] = True
+            fg_seeds[0, 0] = False
+
+    # Enforce strictly non-overlapping Foreground (1) and Background (2) seeds
+    assert not np.any(fg_seeds & bg_seeds), "Foreground and Background seeds must not overlap!"
+
+    markers = np.zeros((rw_size, rw_size), dtype=np.int32)
+    markers[fg_seeds] = 1   # Label 1: Confident Foreground (Egg)
+    markers[bg_seeds] = 2   # Label 2: Confident Background
+
+    # Step 5: Apply Random Walker on same 160x160 normalized grayscale as Standalone RW Baseline
+    gray = cv2.cvtColor(cv2.GaussianBlur(image_rgb, (5, 5), 0), cv2.COLOR_RGB2GRAY)
+    small_gray = cv2.resize(gray, (rw_size, rw_size), interpolation=cv2.INTER_AREA).astype(np.float64) / 255.0
+    labels = random_walker(small_gray, markers, beta=beta, mode="bf")
+
+    # Step 6: Convert prediction to binary mask (255=Foreground label 1, 0=Background label 2)
+    # NO final morphological cleanup or shape constraints applied!
+    pred_small = (labels == 1).astype(np.uint8) * 255
+    final_mask = cv2.resize(pred_small, (w_orig, h_orig), interpolation=cv2.INTER_NEAREST)
+
+    return final_mask, lab_mask_full, markers, image_rgb
+
+print("Controlled LAB + Random Walker pipeline ready (FG=1, BG=2, Unknown=0; no post-RW morphology)!")
+"""))
+
+    cells.append(code("""
+# ============================================================================
+# EVALUATE CONTROLLED LAB + RANDOM WALKER ON THE EXACT SAME 128 DEV IMAGES
+# ============================================================================
+LAB_RW_DIR = "lab_rw_results"
+LAB_RW_MASKS_DIR = os.path.join(LAB_RW_DIR, "masks")
+LAB_RW_OVERLAYS_DIR = os.path.join(LAB_RW_DIR, "overlays")
+os.makedirs(LAB_RW_MASKS_DIR, exist_ok=True)
+os.makedirs(LAB_RW_OVERLAYS_DIR, exist_ok=True)
+
+lab_rw_metrics = []
+lab_rw_records = []
+
+# Map per-image baseline IoU/Dice directly from already-computed standalone baselines
+hsv_a_by_name = {item["filename"]: m for item, m in zip(dev_items, trial_a_metrics)}
+lab_c_by_name = {item["filename"]: m for item, m in zip(dev_items, trial_c_metrics)}
+rw_e_by_name  = {item["filename"]: m for item, m in zip(dev_items, trial_e_metrics)}
+
+for item in tqdm(dev_items, desc="Controlled LAB + RW (128 Dev Images)"):
+    fname = item["filename"]
+    img_bgr = cv2.imread(item["image_path"])
+    gt_mask = cv2.imread(item["gt_mask_path"], cv2.IMREAD_GRAYSCALE)
+
+    pred_mask, lab_mask_raw, markers, img_rgb = segment_egg_lab_plus_rw(img_bgr, rw_size=160, beta=130)
+    m = compute_seg_metrics(pred_mask, gt_mask)
+    lab_rw_metrics.append(m)
+
+    m_lab = lab_c_by_name[fname]
+    m_rw  = rw_e_by_name[fname]
+    m_hsv = hsv_a_by_name[fname]
+
+    stem = os.path.splitext(fname)[0]
+    mask_out_path = os.path.join(LAB_RW_MASKS_DIR, f"{stem}_lab_rw_mask.png")
+    overlay_out_path = os.path.join(LAB_RW_OVERLAYS_DIR, f"{stem}_lab_rw_overlay.jpg")
+    cv2.imwrite(mask_out_path, pred_mask)
+    overlay_rgb = create_egg_overlay(img_rgb, pred_mask, color=(255, 0, 0))
+    cv2.imwrite(overlay_out_path, cv2.cvtColor(overlay_rgb, cv2.COLOR_RGB2BGR))
+
+    lab_rw_records.append({
+        "filename": fname,
+        "scene_group_id": item["scene_group_id"],
+        "lab_rw_iou": round(m["iou"], 4),
+        "lab_rw_dice": round(m["dice"], 4),
+        "hsv_base_iou": round(m_hsv["iou"], 4),
+        "hsv_base_dice": round(m_hsv["dice"], 4),
+        "lab_base_iou": round(m_lab["iou"], 4),
+        "lab_base_dice": round(m_lab["dice"], 4),
+        "rw_base_iou": round(m_rw["iou"], 4),
+        "rw_base_dice": round(m_rw["dice"], 4),
+        "delta_iou_vs_lab": round(m["iou"] - m_lab["iou"], 4),
+        "delta_iou_vs_rw": round(m["iou"] - m_rw["iou"], 4),
+        "mask_path": mask_out_path,
+        "overlay_path": overlay_out_path,
+    })
+
+lab_rw_csv = os.path.join(LAB_RW_DIR, "lab_rw_dev_metrics.csv")
+with open(lab_rw_csv, "w", newline="") as f:
+    writer = csv.DictWriter(f, fieldnames=list(lab_rw_records[0].keys()))
+    writer.writeheader()
+    writer.writerows(lab_rw_records)
+
+n_dev = len(lab_rw_records)
+imp_iou_vs_lab = sum(1 for r in lab_rw_records if r["lab_rw_iou"] > r["lab_base_iou"])
+imp_dice_vs_lab = sum(1 for r in lab_rw_records if r["lab_rw_dice"] > r["lab_base_dice"])
+imp_iou_vs_rw  = sum(1 for r in lab_rw_records if r["lab_rw_iou"] > r["rw_base_iou"])
+imp_dice_vs_rw = sum(1 for r in lab_rw_records if r["lab_rw_dice"] > r["rw_base_dice"])
+
+print("\\n--- CONTROLLED EXPERIMENT: LAB + RANDOM WALKER vs. STANDALONE BASELINES (128 DEV IMAGES) ---")
+print(f"{'Method':<48} | {'Mean IoU':>8} | {'Mean Dice':>9}")
+print("-" * 72)
+print(f"{'1. HSV Thresholding Baseline (Trial A)':<48} | {_avg(trial_a_metrics, 'iou'):>8.4f} | {_avg(trial_a_metrics, 'dice'):>9.4f}")
+print(f"{'2. CIE LAB Thresholding Baseline (Trial C)':<48} | {_avg(trial_c_metrics, 'iou'):>8.4f} | {_avg(trial_c_metrics, 'dice'):>9.4f}")
+print(f"{'3. Standalone Random Walker Baseline (Trial E)':<48} | {_avg(trial_e_metrics, 'iou'):>8.4f} | {_avg(trial_e_metrics, 'dice'):>9.4f}")
+print(f"{'4. Controlled LAB + Random Walker (No Morph/Shape)':<48} | {_avg(lab_rw_metrics, 'iou'):>8.4f} | {_avg(lab_rw_metrics, 'dice'):>9.4f}")
+print("-" * 72)
+print(f"Improved vs. Standalone LAB Baseline : IoU = {imp_iou_vs_lab}/{n_dev} ({imp_iou_vs_lab/n_dev*100:.1f}%), Dice = {imp_dice_vs_lab}/{n_dev} ({imp_dice_vs_lab/n_dev*100:.1f}%)")
+print(f"Improved vs. Standalone RW Baseline  : IoU = {imp_iou_vs_rw}/{n_dev} ({imp_iou_vs_rw/n_dev*100:.1f}%), Dice = {imp_dice_vs_rw}/{n_dev} ({imp_dice_vs_rw/n_dev*100:.1f}%)")
+"""))
+
+    cells.append(md("""
+### 16.1 Controlled Comparison Visualizations (6-Panel: Best, Median, Worst)
+Displays for Best, Median, and Challenging/Worst Dev images:
+`1. Original Image` $\\to$ `2. SAM 2 Ground Truth` $\\to$ `3. LAB Threshold Mask` $\\to$ `4. LAB-Generated Seeds (Green=FG 1, Red=BG 2)` $\\to$ `5. LAB + RW Mask` $\\to$ `6. Final Red Overlay (Dice & IoU)`
+"""))
+
+    cells.append(code("""
+sorted_lab_rw = sorted(lab_rw_records, key=lambda r: r["lab_rw_iou"], reverse=True)
+picks_6 = [sorted_lab_rw[0], sorted_lab_rw[len(sorted_lab_rw) // 2], sorted_lab_rw[-1]]
+tags_6 = ["Best Example", "Median Example", "Worst / Failure Example"]
+
+fig, axes = plt.subplots(len(picks_6), 6, figsize=(24, 12))
+for row_idx, (rec, tag) in enumerate(zip(picks_6, tags_6)):
+    fname = rec["filename"]
+    img_bgr = cv2.imread(summary_map[fname]["image_path"])
+    gt_mask = cv2.imread(summary_map[fname]["mask_path"], cv2.IMREAD_GRAYSCALE)
+    pred_mask, lab_raw, markers, img_rgb = segment_egg_lab_plus_rw(img_bgr, rw_size=160, beta=130)
+    overlay_rgb = create_egg_overlay(img_rgb, pred_mask, color=(255, 0, 0))
+    short_f = fname.split("_jpg")[0]
+
+    # Render LAB-generated seeds overlaid on real image (Green=1 FG, Red=2 BG, Uncolored=0 Unknown)
+    markers_up = cv2.resize(markers.astype(np.uint8), (img_rgb.shape[1], img_rgb.shape[0]), interpolation=cv2.INTER_NEAREST)
+    seed_vis = img_rgb.copy()
+    seed_vis[markers_up == 1] = np.clip(seed_vis[markers_up == 1] * 0.3 + np.array([0, 230, 80]) * 0.7, 0, 255).astype(np.uint8)
+    seed_vis[markers_up == 2] = np.clip(seed_vis[markers_up == 2] * 0.4 + np.array([220, 40, 40]) * 0.6, 0, 255).astype(np.uint8)
+
+    axes[row_idx, 0].imshow(img_rgb)
+    axes[row_idx, 0].set_title(f"{tag}\\n1. Original: {short_f}", fontsize=9, fontweight="bold")
+    axes[row_idx, 0].axis("off")
+
+    axes[row_idx, 1].imshow(gt_mask, cmap="gray")
+    axes[row_idx, 1].set_title("2. SAM 2 Ground Truth", fontsize=9, fontweight="bold")
+    axes[row_idx, 1].axis("off")
+
+    axes[row_idx, 2].imshow(lab_raw, cmap="gray")
+    axes[row_idx, 2].set_title(f"3. LAB Mask\\n(IoU: {rec['lab_base_iou']:.3f})", fontsize=9, color="navy", fontweight="bold")
+    axes[row_idx, 2].axis("off")
+
+    axes[row_idx, 3].imshow(seed_vis)
+    axes[row_idx, 3].set_title("4. LAB Seeds\\n(Green=FG 1, Red=BG 2)", fontsize=9, color="darkgreen", fontweight="bold")
+    axes[row_idx, 3].axis("off")
+
+    axes[row_idx, 4].imshow(pred_mask, cmap="gray")
+    axes[row_idx, 4].set_title(f"5. LAB+RW Mask\\n(RW Base IoU: {rec['rw_base_iou']:.3f})", fontsize=9, color="purple", fontweight="bold")
+    axes[row_idx, 4].axis("off")
+
+    axes[row_idx, 5].imshow(overlay_rgb)
+    axes[row_idx, 5].set_title(f"6. Final Overlay\\nIoU: {rec['lab_rw_iou']:.3f} | Dice: {rec['lab_rw_dice']:.3f}", fontsize=9, color="darkred", fontweight="bold")
+    axes[row_idx, 5].axis("off")
+
+plt.suptitle("Controlled Experiment: LAB + Random Walker (Best, Median, Worst on Dev Split)", fontsize=14, fontweight="bold")
+plt.tight_layout()
+plt.show()
+
+print("\\n--- WORST 5 FAILURE CASES (LAB + RANDOM WALKER) ---")
+for r in sorted_lab_rw[-5:]:
+    print(f"  {r['filename'][:35]:35s} | LAB+RW IoU={r['lab_rw_iou']:.4f} (Dice={r['lab_rw_dice']:.4f}) | LAB={r['lab_base_iou']:.4f} | RW={r['rw_base_iou']:.4f}")
+"""))
+
+    # Cell 17: Task 4 Video Tracking Architecture (Preview)
+    cells.append(md("""
+### 17. Task 4: Video Tracking Architecture Preview
 For Task 4, the assigned YouTube video (`https://www.youtube.com/watch?v=Y4JyV94y2_A`) showcases spinning raw and boiled eggs.
 SAM 2 natively includes `SAM2VideoPredictor` with temporal memory attention to propagate masks across spinning video frames.
 """))
@@ -1763,12 +2008,12 @@ print("SAM 2 Video Predictor class verified:", SAM2VideoPredictor)
 print("Task 4 ready to track individual eggs across the spinning video sequence!")
 """))
 
-    # Cell 17: Summary & Roadmap
+    # Cell 18: Summary & Roadmap
     cells.append(md("""
-### 17. Summary & Assignment Roadmap
+### 18. Summary & Assignment Roadmap
 1. **Task 1 Completed**: Ground truth binary masks generated across all 160 images with verified IoU > 0.95.
 2. **Experiment Log Completed**: Documented Trial 1 (Uncorrected Baseline) $\\to$ Trial 3 (Refined SAM 2) $\\to$ Grounded-SAM 2 & Live SAM 3.
-3. **Task 2 Classical Methods Implemented**: Implemented & compared **HSV** (Trials A/B), **CIE $L^*a^*b^*$** (Trials C/D), and **Random Walker** (Trials E/F) strictly on the 128 Dev images.
+3. **Task 2 Classical Methods & Controlled Experiment**: Implemented **HSV** (Trials A/B), **CIE $L^*a^*b^*$** (Trials C/D), **Random Walker** (Trials E/F), and **Controlled LAB + Random Walker** (Section 16, zero post-RW morphology/shape constraints) strictly on the 128 Dev images.
 4. **Task 3 Roadmap**: Quantitative evaluation (Dice/F1, IoU, Precision, Recall) on the held-out 32 Eval images + Qualitative failure mode analysis.
 5. **Task 4 Roadmap**: Run egg tracking on the YouTube video using SAM 2 Video Predictor.
 """))

@@ -1824,13 +1824,214 @@ plt.show()
 """))
 
     # =========================================================================
-    # SECTION 18: TASK 3 — HELD-OUT EVALUATION ON THE 32 EVAL IMAGES
+    # SECTION 18: HSV + CANNY BOUNDARY-GUIDED GRABCUT PIPELINE
     # =========================================================================
     cells.append(md("""
 ---
-## 18. Task 3: Evaluation & Qualitative Analysis on Held-Out Eval Split (32 Images)
+## 18. HSV + Canny Boundary-Guided GrabCut Pipeline
 
-Now we run our **locked final classical pipeline** (`Trial G: HSV + LAB + GrabCut + Smooth Boundary`) along with standalone **HSV (Trial B)** and **LAB (Trial D)** once on the **32 strictly held-out Evaluation (`eval`) images**, treating Task 1 **SAM 2** masks as Ground Truth.
+Implements the exact edge-guided segmentation pipeline:
+1. **Original egg image** $\\to$ **HSV segmentation** (`HSV mask: Initial egg region`) + **Canny edge detection** (`Canny edges: Boundary guidance`).
+2. **Build an improved GrabCut initial mask**:
+   - Uses CLAHE-enhanced $L^*$ with median-calibrated Canny thresholds (`low = 0.66·med`, `high = 1.33·med`).
+   - Subtracts the dilated Canny edge barrier (`edge_band`) from `hsv_mask` *before* eroding/distance-transforming the **Definite Foreground (`GC_FGD = 1`)** core so FG seeds never cross a detected edge seam (e.g., egg vs. white cloth).
+   - Marks the Canny boundary band around the egg as **Probable Background (`GC_PR_BGD = 2`)**, interior `hsv_mask` as **Probable Foreground (`GC_PR_FGD = 3`)**, and far exterior as **Definite Background (`GC_BGD = 0`)**.
+3. **GrabCut optimization** $\\to$ **Final egg segmentation** (hole-filled, contour-selected, boundary-smoothed).
+"""))
+
+    cells.append(code("""
+# ============================================================================
+# HSV + CANNY EDGE DETECTION -> IMPROVED GRABCUT -> FINAL EGG SEGMENTATION
+# ============================================================================
+def compute_canny_boundary_guidance(image_rgb):
+    \"\"\"Compute auto-calibrated Canny edges on CLAHE-enhanced L* channel.\"\"\"
+    blurred = cv2.GaussianBlur(image_rgb, (5, 5), 0)
+    L_chan = cv2.cvtColor(blurred, cv2.COLOR_RGB2LAB)[..., 0]
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    L_eq = cv2.GaussianBlur(clahe.apply(L_chan), (5, 5), 0)
+
+    med = float(np.median(L_eq))
+    low_t = max(15, int(0.66 * med))
+    high_t = min(255, max(low_t + 30, int(1.33 * med)))
+    canny_edges = cv2.Canny(L_eq, low_t, high_t)
+    return canny_edges
+
+
+def build_canny_guided_grabcut_mask(hsv_mask, canny_edges):
+    \"\"\"
+    Combine HSV mask (initial egg region) + Canny edges (boundary guidance)
+    into a 4-zone GrabCut initial mask (GC_BGD=0, GC_FGD=1, GC_PR_BGD=2, GC_PR_FGD=3).
+    \"\"\"
+    h_img, w_img = hsv_mask.shape
+    gc_mask = np.full((h_img, w_img), cv2.GC_BGD, dtype=np.uint8)
+
+    # Dilate Canny edges to form a boundary barrier
+    edge_band = cv2.dilate(canny_edges, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    halo = cv2.dilate(hsv_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)))
+
+    # Mark uncertain halo around HSV region as Probable Background, interior as Probable Foreground
+    gc_mask[halo > 0] = cv2.GC_PR_BGD
+    gc_mask[hsv_mask > 0] = cv2.GC_PR_FGD
+
+    # Use Canny edge band within halo as explicit boundary uncertainty (blocks bleed across edges)
+    gc_mask[(edge_band > 0) & (halo > 0)] = cv2.GC_PR_BGD
+
+    # Split touching regions at Canny edges BEFORE picking Definite Foreground core
+    hsv_cut = cv2.bitwise_and(hsv_mask, cv2.bitwise_not(edge_band))
+    cut_selected = _select_egg_contour_lab(hsv_cut, (h_img, w_img))
+    core_src = cut_selected if np.sum(cut_selected > 0) > 1000 else hsv_mask
+
+    fg_core = cv2.erode(core_src, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13)))
+    if np.sum(fg_core > 0) < 200 and np.sum(core_src > 0) > 0:
+        dist = cv2.distanceTransform((core_src > 0).astype(np.uint8), cv2.DIST_L2, 5)
+        fg_core = (dist >= 0.45 * float(dist.max())).astype(np.uint8) * 255
+
+    # Ensure Definite FG does not sit directly on a Canny edge
+    fg_core = cv2.bitwise_and(fg_core, cv2.bitwise_not(edge_band))
+    gc_mask[fg_core > 0] = cv2.GC_FGD
+    return gc_mask
+
+
+def segment_egg_hsv_canny_grabcut(image_rgb):
+    \"\"\"
+    Full Pipeline:
+      Original egg image
+        -> HSV mask (initial egg region) + Canny edges (boundary guidance)
+        -> Improved GrabCut initial mask
+        -> Final egg segmentation
+    \"\"\"
+    h_img, w_img = image_rgb.shape[:2]
+    hsv_mask, _ = segment_egg_hsv_refined(image_rgb)
+    canny_edges = compute_canny_boundary_guidance(image_rgb)
+    gc_init_mask = build_canny_guided_grabcut_mask(hsv_mask, canny_edges)
+
+    # Keep a copy of the initial GrabCut trimap for visualization
+    gc_trimap_vis = gc_init_mask.copy()
+
+    if not np.any((gc_init_mask == cv2.GC_FGD) | (gc_init_mask == cv2.GC_PR_FGD)) or not np.any((gc_init_mask == cv2.GC_BGD) | (gc_init_mask == cv2.GC_PR_BGD)):
+        final_mask = _select_egg_contour_lab(_fill_internal_holes(hsv_mask), (h_img, w_img))
+        return final_mask, hsv_mask, canny_edges, gc_trimap_vis
+
+    bgd_model = np.zeros((1, 65), np.float64)
+    fgd_model = np.zeros((1, 65), np.float64)
+    img_bgr = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2BGR)
+
+    try:
+        cv2.grabCut(img_bgr, gc_init_mask, None, bgd_model, fgd_model, 5, cv2.GC_INIT_WITH_MASK)
+        raw_gc = np.where((gc_init_mask == cv2.GC_FGD) | (gc_init_mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
+    except Exception:
+        raw_gc = hsv_mask
+
+    filled = _fill_internal_holes(raw_gc)
+    out_mask = _select_egg_contour_lab(filled, (h_img, w_img))
+    if np.sum(out_mask > 0) > 0:
+        out_mask = cv2.morphologyEx(out_mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+        blurred = cv2.GaussianBlur(out_mask.astype(np.float32), (7, 7), 1.5)
+        out_mask = np.where(blurred >= 127.5, 255, 0).astype(np.uint8)
+
+    return out_mask, hsv_mask, canny_edges, gc_trimap_vis
+
+print("HSV + Canny Boundary-Guided GrabCut pipeline ready!")
+"""))
+
+    cells.append(code("""
+# ============================================================================
+# EVALUATE HSV + CANNY + GRABCUT ON ALL 128 DEV IMAGES
+# ============================================================================
+HSV_CANNY_DIR = "hsv_canny_grabcut_results"
+HC_MASKS_DIR = os.path.join(HSV_CANNY_DIR, "masks")
+HC_OVERLAYS_DIR = os.path.join(HSV_CANNY_DIR, "overlays")
+os.makedirs(HC_MASKS_DIR, exist_ok=True)
+os.makedirs(HC_OVERLAYS_DIR, exist_ok=True)
+
+trial_h_metrics = []
+hc_dev_records = []
+
+for item in tqdm(dev_items, desc="HSV + Canny + GrabCut (128 Dev Images)"):
+    fname = item["filename"]
+    img_rgb = cv2.cvtColor(cv2.imread(item["image_path"]), cv2.COLOR_BGR2RGB)
+    gt_mask = cv2.imread(item["gt_mask_path"], cv2.IMREAD_GRAYSCALE)
+
+    pred_h, _, _, _ = segment_egg_hsv_canny_grabcut(img_rgb)
+    mh = compute_seg_metrics(pred_h, gt_mask)
+    mh["bf1"] = compute_boundary_f1(pred_h, gt_mask, tol=3)
+    trial_h_metrics.append(mh)
+
+    stem = os.path.splitext(fname)[0]
+    m_path = os.path.join(HC_MASKS_DIR, f"{stem}_hsv_canny_gc_mask.png")
+    o_path = os.path.join(HC_OVERLAYS_DIR, f"{stem}_hsv_canny_gc_overlay.jpg")
+    cv2.imwrite(m_path, pred_h)
+    cv2.imwrite(o_path, cv2.cvtColor(create_egg_overlay(img_rgb, pred_h, color=(255, 0, 0)), cv2.COLOR_RGB2BGR))
+
+    hc_dev_records.append({
+        "filename": fname,
+        "hsv_iou": hsv_by_name[fname]["trial_b_iou"],
+        "hsv_canny_gc_iou": round(mh["iou"], 4),
+        "hsv_canny_gc_dice": round(mh["dice"], 4),
+        "hsv_canny_gc_bf1": round(mh["bf1"], 4),
+        "mask_path": m_path,
+        "overlay_path": o_path,
+    })
+
+hc_csv = os.path.join(HSV_CANNY_DIR, "hsv_canny_gc_dev_metrics.csv")
+with open(hc_csv, "w", newline="") as f:
+    writer = csv.DictWriter(f, fieldnames=list(hc_dev_records[0].keys()))
+    writer.writeheader()
+    writer.writerows(hc_dev_records)
+
+print("\\n--- DEV COMPARISON: HSV vs. LAB vs. HSV+LAB+GrabCut vs. HSV+Canny+GrabCut (128 DEV IMAGES) ---")
+print(f"{'Method':<52} | {'IoU':>7} | {'Dice':>7} | {'Prec':>7} | {'Rec':>7} | {'BF1(3px)':>8}")
+print("-" * 100)
+print(f"{'Trial B: HSV Refined + Shape Prior':<52} | {_avg(trial_b_metrics, 'iou'):>7.4f} | {_avg(trial_b_metrics, 'dice'):>7.4f} | {_avg(trial_b_metrics, 'precision'):>7.4f} | {_avg(trial_b_metrics, 'recall'):>7.4f} | {np.mean(hsv_b_bf1):>8.4f}")
+print(f"{'Trial D: LAB CLAHE + Otsu + Shape Prior':<52} | {_avg(trial_d_metrics, 'iou'):>7.4f} | {_avg(trial_d_metrics, 'dice'):>7.4f} | {_avg(trial_d_metrics, 'precision'):>7.4f} | {_avg(trial_d_metrics, 'recall'):>7.4f} | {np.mean(lab_d_bf1):>8.4f}")
+print(f"{'Trial G: HSV+LAB + GrabCut + Smooth':<52} | {_avg(trial_g_metrics, 'iou'):>7.4f} | {_avg(trial_g_metrics, 'dice'):>7.4f} | {_avg(trial_g_metrics, 'precision'):>7.4f} | {_avg(trial_g_metrics, 'recall'):>7.4f} | {_avg(trial_g_metrics, 'bf1'):>8.4f}")
+print(f"{'Trial H: HSV + Canny Edges + GrabCut (Pipeline)':<52} | {_avg(trial_h_metrics, 'iou'):>7.4f} | {_avg(trial_h_metrics, 'dice'):>7.4f} | {_avg(trial_h_metrics, 'precision'):>7.4f} | {_avg(trial_h_metrics, 'recall'):>7.4f} | {_avg(trial_h_metrics, 'bf1'):>8.4f}")
+"""))
+
+    cells.append(code("""
+# Visualize every stage of the HSV + Canny + GrabCut Flowchart (Best, Median, Biggest Gain over HSV)
+def _colorize_gc_trimap(gc_trimap):
+    vis = np.zeros((*gc_trimap.shape, 3), dtype=np.uint8)
+    vis[gc_trimap == cv2.GC_BGD] = [40, 20, 20]        # Dark Red/Black: Definite BG
+    vis[gc_trimap == cv2.GC_PR_BGD] = [245, 175, 45]   # Amber/Orange: Canny Boundary & Halo (PR_BGD)
+    vis[gc_trimap == cv2.GC_PR_FGD] = [110, 200, 140]  # Soft Green: Probable FG
+    vis[gc_trimap == cv2.GC_FGD] = [0, 255, 80]        # Bright Green: Definite FG Core
+    return vis
+
+sorted_hc = sorted(hc_dev_records, key=lambda r: r["hsv_canny_gc_iou"], reverse=True)
+gain_hc = max(hc_dev_records, key=lambda r: r["hsv_canny_gc_iou"] - r["hsv_iou"])
+picks_hc = [sorted_hc[0], sorted_hc[len(sorted_hc) // 2], gain_hc]
+tags_hc = ["Best Result", "Median Result", "Biggest Boundary Gain over HSV"]
+
+fig, axes = plt.subplots(len(picks_hc), 6, figsize=(24, 12))
+for r_idx, (rec, tag) in enumerate(zip(picks_hc, tags_hc)):
+    fname = rec["filename"]
+    img_rgb = cv2.cvtColor(cv2.imread(summary_map[fname]["image_path"]), cv2.COLOR_BGR2RGB)
+    pred_h, hsv_m, canny_e, gc_tri = segment_egg_hsv_canny_grabcut(img_rgb)
+    overlay_h = create_egg_overlay(img_rgb, pred_h, color=(255, 0, 0))
+    trimap_rgb = _colorize_gc_trimap(gc_tri)
+    short_f = fname.split("_jpg")[0]
+
+    axes[r_idx, 0].imshow(img_rgb); axes[r_idx, 0].set_title(f"{tag}\\n1. Original: {short_f}", fontsize=9, fontweight="bold"); axes[r_idx, 0].axis("off")
+    axes[r_idx, 1].imshow(hsv_m, cmap="gray"); axes[r_idx, 1].set_title(f"2. HSV Mask\\n(Initial Egg IoU={rec['hsv_iou']:.3f})", fontsize=9, color="navy", fontweight="bold"); axes[r_idx, 1].axis("off")
+    axes[r_idx, 2].imshow(canny_e, cmap="gray"); axes[r_idx, 2].set_title("3. Canny Edges\\n(Boundary Guidance)", fontsize=9, fontweight="bold"); axes[r_idx, 2].axis("off")
+    axes[r_idx, 3].imshow(trimap_rgb); axes[r_idx, 3].set_title("4. Improved GrabCut Mask\\n(Green=FG, Orange=Edge/BG)", fontsize=9, color="darkgreen", fontweight="bold"); axes[r_idx, 3].axis("off")
+    axes[r_idx, 4].imshow(pred_h, cmap="gray"); axes[r_idx, 4].set_title(f"5. Final Segmentation\\nIoU={rec['hsv_canny_gc_iou']:.3f} BF1={rec['hsv_canny_gc_bf1']:.3f}", fontsize=9, color="purple", fontweight="bold"); axes[r_idx, 4].axis("off")
+    axes[r_idx, 5].imshow(overlay_h); axes[r_idx, 5].set_title(f"6. Final Red Overlay\\nDice={rec['hsv_canny_gc_dice']:.3f}", fontsize=9, color="darkred", fontweight="bold"); axes[r_idx, 5].axis("off")
+
+plt.suptitle("Section 18: HSV + Canny Edge Detection -> Improved GrabCut -> Final Egg Segmentation", fontsize=14, fontweight="bold")
+plt.tight_layout()
+plt.show()
+"""))
+
+    # =========================================================================
+    # SECTION 19: TASK 3 — HELD-OUT EVALUATION ON THE 32 EVAL IMAGES
+    # =========================================================================
+    cells.append(md("""
+---
+## 19. Task 3: Evaluation & Qualitative Analysis on Held-Out Eval Split (32 Images)
+
+Now we run our **HSV (Trial B)**, **LAB (Trial D)**, **`HSV + LAB + GrabCut` (Trial G)**, and **`HSV + Canny + GrabCut` (Trial H)** once on the **32 strictly held-out Evaluation (`eval`) images**, treating Task 1 **SAM 2** masks as Ground Truth.
 
 This measures true zero-leakage generalization and highlights the exact qualitative failure modes for the Task 3 report.
 """))
@@ -1845,7 +2046,7 @@ EVAL_OVERLAYS_DIR = os.path.join(EVAL_DIR, "overlays")
 os.makedirs(EVAL_MASKS_DIR, exist_ok=True)
 os.makedirs(EVAL_OVERLAYS_DIR, exist_ok=True)
 
-eval_hsv_m, eval_lab_m, eval_fin_m = [], [], []
+eval_hsv_m, eval_lab_m, eval_fin_m, eval_hc_m = [], [], [], []
 eval_records = []
 
 for item in tqdm(eval_items, desc="Task 3 Eval Split (32 Held-Out Images)"):
@@ -1857,31 +2058,36 @@ for item in tqdm(eval_items, desc="Task 3 Eval Split (32 Held-Out Images)"):
     p_hsv, _ = segment_egg_hsv_refined(img_rgb)
     p_lab, _ = segment_egg_lab_refined(img_rgb)
     p_fin = segment_egg_hsv_lab_grabcut(img_rgb, smooth_boundary=True)
+    p_hc, _, _, _ = segment_egg_hsv_canny_grabcut(img_rgb)
 
     mh = compute_seg_metrics(p_hsv, gt_mask); mh["bf1"] = compute_boundary_f1(p_hsv, gt_mask, tol=3)
     ml = compute_seg_metrics(p_lab, gt_mask); ml["bf1"] = compute_boundary_f1(p_lab, gt_mask, tol=3)
     mf = compute_seg_metrics(p_fin, gt_mask); mf["bf1"] = compute_boundary_f1(p_fin, gt_mask, tol=3)
+    mhc = compute_seg_metrics(p_hc, gt_mask); mhc["bf1"] = compute_boundary_f1(p_hc, gt_mask, tol=3)
 
     eval_hsv_m.append(mh)
     eval_lab_m.append(ml)
     eval_fin_m.append(mf)
+    eval_hc_m.append(mhc)
 
     stem = os.path.splitext(fname)[0]
     m_path = os.path.join(EVAL_MASKS_DIR, f"{stem}_eval_final_mask.png")
     o_path = os.path.join(EVAL_OVERLAYS_DIR, f"{stem}_eval_final_overlay.jpg")
-    cv2.imwrite(m_path, p_fin)
-    cv2.imwrite(o_path, cv2.cvtColor(create_egg_overlay(img_rgb, p_fin, color=(255, 0, 0)), cv2.COLOR_RGB2BGR))
+    cv2.imwrite(m_path, p_hc)
+    cv2.imwrite(o_path, cv2.cvtColor(create_egg_overlay(img_rgb, p_hc, color=(255, 0, 0)), cv2.COLOR_RGB2BGR))
 
     eval_records.append({
         "filename": fname,
         "scene_group_id": item["scene_group_id"],
         "hsv_iou": round(mh["iou"], 4),
         "lab_iou": round(ml["iou"], 4),
-        "final_iou": round(mf["iou"], 4),
-        "final_dice": round(mf["dice"], 4),
-        "final_precision": round(mf["precision"], 4),
-        "final_recall": round(mf["recall"], 4),
-        "final_bf1": round(mf["bf1"], 4),
+        "hsv_lab_gc_iou": round(mf["iou"], 4),
+        "hsv_canny_gc_iou": round(mhc["iou"], 4),
+        "final_iou": round(mhc["iou"], 4),
+        "final_dice": round(mhc["dice"], 4),
+        "final_precision": round(mhc["precision"], 4),
+        "final_recall": round(mhc["recall"], 4),
+        "final_bf1": round(mhc["bf1"], 4),
         "mask_path": m_path,
         "overlay_path": o_path,
     })
@@ -1893,11 +2099,12 @@ with open(eval_csv, "w", newline="") as f:
     writer.writerows(eval_records)
 
 print("\\n--- TASK 3 QUANTITATIVE RESULTS (32 HELD-OUT EVAL IMAGES vs SAM 2 GT) ---")
-print(f"{'Model':<46} | {'IoU':>7} | {'Dice':>7} | {'Prec':>7} | {'Rec':>7} | {'BF1(3px)':>8}")
-print("-" * 94)
-print(f"{'HSV Refined (Trial B)':<46} | {_avg(eval_hsv_m, 'iou'):>7.4f} | {_avg(eval_hsv_m, 'dice'):>7.4f} | {_avg(eval_hsv_m, 'precision'):>7.4f} | {_avg(eval_hsv_m, 'recall'):>7.4f} | {_avg(eval_hsv_m, 'bf1'):>8.4f}")
-print(f"{'CIE LAB Refined (Trial D)':<46} | {_avg(eval_lab_m, 'iou'):>7.4f} | {_avg(eval_lab_m, 'dice'):>7.4f} | {_avg(eval_lab_m, 'precision'):>7.4f} | {_avg(eval_lab_m, 'recall'):>7.4f} | {_avg(eval_lab_m, 'bf1'):>8.4f}")
-print(f"{'Final (HSV+LAB + GrabCut + Smooth, Trial G)':<46} | {_avg(eval_fin_m, 'iou'):>7.4f} | {_avg(eval_fin_m, 'dice'):>7.4f} | {_avg(eval_fin_m, 'precision'):>7.4f} | {_avg(eval_fin_m, 'recall'):>7.4f} | {_avg(eval_fin_m, 'bf1'):>8.4f}")
+print(f"{'Model':<50} | {'IoU':>7} | {'Dice':>7} | {'Prec':>7} | {'Rec':>7} | {'BF1(3px)':>8}")
+print("-" * 98)
+print(f"{'HSV Refined (Trial B)':<50} | {_avg(eval_hsv_m, 'iou'):>7.4f} | {_avg(eval_hsv_m, 'dice'):>7.4f} | {_avg(eval_hsv_m, 'precision'):>7.4f} | {_avg(eval_hsv_m, 'recall'):>7.4f} | {_avg(eval_hsv_m, 'bf1'):>8.4f}")
+print(f"{'CIE LAB Refined (Trial D)':<50} | {_avg(eval_lab_m, 'iou'):>7.4f} | {_avg(eval_lab_m, 'dice'):>7.4f} | {_avg(eval_lab_m, 'precision'):>7.4f} | {_avg(eval_lab_m, 'recall'):>7.4f} | {_avg(eval_lab_m, 'bf1'):>8.4f}")
+print(f"{'HSV + LAB + GrabCut + Smooth (Trial G)':<50} | {_avg(eval_fin_m, 'iou'):>7.4f} | {_avg(eval_fin_m, 'dice'):>7.4f} | {_avg(eval_fin_m, 'precision'):>7.4f} | {_avg(eval_fin_m, 'recall'):>7.4f} | {_avg(eval_fin_m, 'bf1'):>8.4f}")
+print(f"{'HSV + Canny Edges + GrabCut (Trial H)':<50} | {_avg(eval_hc_m, 'iou'):>7.4f} | {_avg(eval_hc_m, 'dice'):>7.4f} | {_avg(eval_hc_m, 'precision'):>7.4f} | {_avg(eval_hc_m, 'recall'):>7.4f} | {_avg(eval_hc_m, 'bf1'):>8.4f}")
 
 # Qualitative Error Analysis: Plot Worst 4 Failure Cases on Held-Out Eval Split
 worst_eval = sorted(eval_records, key=lambda r: r["final_iou"])[:4]
@@ -1912,7 +2119,7 @@ for r_idx, rec in enumerate(worst_eval):
 
     axes[r_idx, 0].imshow(img_rgb); axes[r_idx, 0].set_title(f"Eval Failure #{r_idx+1}: {short_f}", fontsize=9.5, fontweight="bold"); axes[r_idx, 0].axis("off")
     axes[r_idx, 1].imshow(gt_mask, cmap="gray"); axes[r_idx, 1].set_title("SAM 2 Ground Truth", fontsize=9.5, fontweight="bold"); axes[r_idx, 1].axis("off")
-    axes[r_idx, 2].imshow(fin_mask, cmap="gray"); axes[r_idx, 2].set_title(f"Final Pred (IoU={rec['final_iou']:.3f} | Dice={rec['final_dice']:.3f})", fontsize=9.5, color="navy", fontweight="bold"); axes[r_idx, 2].axis("off")
+    axes[r_idx, 2].imshow(fin_mask, cmap="gray"); axes[r_idx, 2].set_title(f"HSV+Canny+GC (IoU={rec['final_iou']:.3f} | Dice={rec['final_dice']:.3f})", fontsize=9.5, color="navy", fontweight="bold"); axes[r_idx, 2].axis("off")
     axes[r_idx, 3].imshow(err_map); axes[r_idx, 3].set_title(f"Boundary Error (BF1={rec['final_bf1']:.3f})\\nGreen=TP Red=FP Blue=FN", fontsize=9.5, color="darkred", fontweight="bold"); axes[r_idx, 3].axis("off")
 
 plt.suptitle("Task 3 Qualitative Error Analysis: Worst 4 Cases on Held-Out Eval Split", fontsize=14, fontweight="bold")
@@ -1921,10 +2128,10 @@ plt.show()
 """))
 
     # =========================================================================
-    # SECTION 19 & 20: TASK 4 PREVIEW & SUMMARY
+    # SECTION 20 & 21: TASK 4 PREVIEW & SUMMARY
     # =========================================================================
     cells.append(md("""
-### 19. Task 4: Video Tracking Architecture Preview
+### 20. Task 4: Video Tracking Architecture Preview
 For Task 4, the assigned YouTube video (`https://www.youtube.com/watch?v=Y4JyV94y2_A`) showcases spinning raw and boiled eggs.
 SAM 2 natively includes `SAM2VideoPredictor` with temporal memory attention to propagate masks across spinning video frames.
 """))
@@ -1936,13 +2143,13 @@ print("Task 4 ready to track individual eggs across the spinning video sequence!
 """))
 
     cells.append(md("""
-### 20. Summary & Assignment Roadmap
+### 21. Summary & Assignment Roadmap
 1. **Task 1 Completed**: Ground truth binary masks generated across all 160 images with SAM 2 (`sam2.1_hiera_large.pt`) + comparative study with Grounded-SAM 2 & Live SAM 3.
 2. **Leakage-Free 80:20 Split**: Clustered near-duplicate and same-scene images via dihedral dHash + `8×8×8` RGB histograms into `141` independent groups (`128` Dev / `32` Eval).
-3. **Task 2 Completed (`HSV + LAB` & Egg Boundary Refinement)**:
+3. **Task 2 Completed (`HSV + LAB` & Edge-Guided Boundary Refinement)**:
    - Kept **HSV** and **CIE LAB** as the two core approaches (archiving Random Walker variants to `archive/random_walker_experiments.py`).
    - Diagnosed boundary failure modes (`FP` bleed vs. `FN` shaded rims) using Boundary F1 (3px) and Sobel lightness gradients.
-   - Improved egg boundaries via **HSV + LAB Consensus**, **Edge-Aware GrabCut Trimap Refinement**, **Hole Filling**, and **Contour Smoothing**.
+   - Improved egg boundaries via **HSV + LAB + GrabCut** and **HSV + Canny Edge Detection $\\to$ Improved GrabCut Trimap $\\to$ Final Egg Segmentation**.
 4. **Task 3 Completed**: Quantitative & qualitative evaluation on the `32` held-out Eval images against SAM 2 Ground Truth.
 5. **Task 4 Next**: Run multi-egg tracking on the spinning egg YouTube video.
 """))

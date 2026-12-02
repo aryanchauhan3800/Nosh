@@ -4340,11 +4340,444 @@ else:
 """))
 
     # =========================================================================
-    # SECTION 23: TASK 3 — HELD-OUT EVALUATION ON THE 32 EVAL IMAGES
+    # SECTION 23: STEP 1-4 AUDIT & FIX OF GRABCUT SEED PLACEMENT (4 IMAGES)
     # =========================================================================
     cells.append(md("""
 ---
-## 23. Task 3: Evaluation & Qualitative Analysis on Held-Out Eval Split (32 Images)
+## 23. Targeted Seed-Placement Audit & Fix (`not_damaged_134`, `147`, `121`, `95`)
+
+Following the Phase 1 inspection, we run a 4-step controlled diagnostic and fix while keeping Sections 13–22 unchanged:
+
+1. **Step 1 — Inspect the 4 images (`not_damaged_134`, `147`, `121`, `95`)**:
+   - Examine candidate extraction, candidate validation scores, multi-egg scenes (`134`, `147`), why `not_damaged_121` produces no definite foreground seeds, and why `not_damaged_95` succeeds (must be preserved).
+2. **Step 2 — Audit the 4 GrabCut labels separately**:
+   - Visualize `Definite Foreground (GC_FGD = 1)`, `Probable Foreground (GC_PR_FGD = 3)`, `Probable Background (GC_PR_BGD = 2)`, and `Definite Background (GC_BGD = 0)` as 4 separate maps, print their exact pixel counts, and measure foreground seed overlap with the SAM 2 reference mask.
+3. **Step 3 — Fix seed placement (`generate_corrected_grabcut_seeds`)**:
+   - Hole-fill minor surface specular gaps in the selected candidate before eroding (`cv2.erode`) so surface highlights and `canny_barrier` do not hollow out or erase `GC_FGD` inside valid eggs (`121`).
+   - Use the eroded inner core for **Definite Foreground (`GC_FGD`)**, the remaining candidate region for **Probable Foreground (`GC_PR_FGD`)**, an outside transition halo for **Probable Background (`GC_PR_BGD`)**, and far exterior for **Definite Background (`GC_BGD`)**.
+   - Apply a transparent **candidate reliability check**: if the selected candidate is unreliable, generate **0 Definite Foreground seeds (`GC_FGD`)** rather than locking seeds to a decoy.
+4. **Step 4 — Retest & Compare**:
+   - Compare the existing pipeline (`Section 22`) vs. the corrected seed-generation pipeline side-by-side on all 4 images.
+"""))
+
+    cells.append(code("""
+# ============================================================================
+# STEP 1 & STEP 2: INSPECT 4 TARGET IMAGES & AUDIT ALL 4 GRABCUT LABELS
+# ============================================================================
+import os, cv2, numpy as np, matplotlib.pyplot as plt
+
+STEP1_PREFIXES = [
+    ("not_damaged_134", "Candidate selection and seed placement"),
+    ("not_damaged_147", "Multiple eggs and seed placement"),
+    ("not_damaged_121", "Why candidate produces no foreground seeds"),
+    ("not_damaged_95",  "Successful example to preserve"),
+]
+
+# Helper if running Section 23 after a partial session
+if "segment_egg_lab_gray_canny_grabcut" not in globals():
+    raise RuntimeError("Please run Sections 1-22A first so `dev_items`, `summary_map`, and `segment_egg_lab_gray_canny_grabcut` are loaded.")
+
+if "_verify_sam_target_alignment" not in globals():
+    def _verify_sam_target_alignment(pred_mask, candidates, gt_mask, h_img, w_img):
+        gt_b, pr_b = gt_mask > 0, pred_mask > 0
+        img_diag = float(np.hypot(h_img, w_img))
+        num_gt_cc, _, gt_stats, gt_cents = cv2.connectedComponentsWithStats(gt_b.astype(np.uint8), connectivity=8)
+        valid_gt_ccs = [(i, int(gt_stats[i, cv2.CC_STAT_AREA]), gt_cents[i]) for i in range(1, num_gt_cc) if int(gt_stats[i, cv2.CC_STAT_AREA]) >= 200]
+        best_cc_iou = max([float(compute_seg_metrics(c["mask"], gt_mask)["iou"]) for c in candidates], default=0.0)
+        if np.sum(pr_b) == 0:
+            return "EMPTY_PRED", 1.0, len(valid_gt_ccs), len(candidates), best_cc_iou
+        M_pr = cv2.moments(pr_b.astype(np.uint8))
+        norm_dist = min(float(np.hypot(M_pr["m10"]/M_pr["m00"] - gx, M_pr["m01"]/M_pr["m00"] - gy)) for _, _, (gx, gy) in valid_gt_ccs) / max(1.0, img_diag) if (M_pr["m00"] > 0 and valid_gt_ccs) else 1.0
+        pred_iou = float(compute_seg_metrics(pred_mask, gt_mask)["iou"])
+        verdict = "ALIGNED_SAME_EGG" if (pred_iou >= 0.30 or (norm_dist <= 0.16 and np.any(pr_b & gt_b))) else ("MULTI_EGG_INSTANCE_DIFF" if best_cc_iou >= 0.40 else "HSV_OR_SAM_MISMATCH")
+        return verdict, norm_dist, len(valid_gt_ccs), len(candidates), best_cc_iou
+
+def _diagnose_seed_zero_reason(res_lgc, feat_bundle):
+    \"\"\"Determine the exact code path causing missing/zero Definite FG seeds.\"\"\"
+    fgd_cnt = int(np.sum(res_lgc["gc_trimap"] == cv2.GC_FGD))
+    if fgd_cnt > 0:
+        return f"Generated {fgd_cnt:,} GC_FGD pixels (active)"
+    if not res_lgc["candidates"]:
+        return "No candidates passed extraction filters"
+    if not np.any(res_lgc["selected_mask"] > 0):
+        return "Selected candidate mask is empty"
+    if res_lgc["is_uncertain"]:
+        return (
+            f"Blocked by `is_uncertain=True` (best_score={res_lgc['best_score']:.3f} "
+            f"< uncertainty_score_thresh={LGC_CFG['uncertainty_score_thresh']:.2f})"
+        )
+    # Check if canny_barrier or 11x11+ erosion wiped out the interior
+    sel = res_lgc["selected_mask"]
+    rim_r = max(1, LGC_CFG["rim_exclude_px"])
+    inner_safe = cv2.erode(sel, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rim_r + 1, 2 * rim_r + 1)))
+    inner_after_canny = cv2.bitwise_and(inner_safe, cv2.bitwise_not(feat_bundle["canny_barrier"]))
+    return (
+        f"Erosion + Canny-barrier removal emptied core "
+        f"(selected={int(np.sum(sel > 0)):,} px -> after inner_safe={int(np.sum(inner_safe > 0)):,} px "
+        f"-> after ~canny_barrier={int(np.sum(inner_after_canny > 0)):,} px)"
+    )
+
+def _audit_4_grabcut_labels(gc_trimap, gt_mask):
+    gt_b = gt_mask > 0
+    fgd = gc_trimap == cv2.GC_FGD
+    pr_fgd = gc_trimap == cv2.GC_PR_FGD
+    pr_bgd = gc_trimap == cv2.GC_PR_BGD
+    bgd = gc_trimap == cv2.GC_BGD
+
+    n_fgd = int(np.sum(fgd))
+    n_pr_fgd = int(np.sum(pr_fgd))
+    n_pr_bgd = int(np.sum(pr_bgd))
+    n_bgd = int(np.sum(bgd))
+    gt_px = int(np.sum(gt_b))
+
+    fgd_gt_ov = int(np.sum(fgd & gt_b))
+    pr_fgd_gt_ov = int(np.sum(pr_fgd & gt_b))
+    any_fg_gt_ov = int(np.sum((fgd | pr_fgd) & gt_b))
+
+    return {
+        "fgd_mask": fgd,
+        "pr_fgd_mask": pr_fgd,
+        "pr_bgd_mask": pr_bgd,
+        "bgd_mask": bgd,
+        "n_fgd": n_fgd,
+        "n_pr_fgd": n_pr_fgd,
+        "n_pr_bgd": n_pr_bgd,
+        "n_bgd": n_bgd,
+        "gt_px": gt_px,
+        "fgd_gt_ov": fgd_gt_ov,
+        "fgd_prec": (fgd_gt_ov / float(n_fgd)) if n_fgd > 0 else 0.0,
+        "fgd_rec": (fgd_gt_ov / float(max(1, gt_px))),
+        "pr_fgd_gt_ov": pr_fgd_gt_ov,
+        "any_fg_gt_ov": any_fg_gt_ov,
+    }
+
+step12_audit_data = []
+print("=== STEP 1 & STEP 2 AUDIT: EXISTING PIPELINE ON THE 4 TARGET IMAGES ===")
+
+for pref, goal_note in STEP1_PREFIXES:
+    item = next((it for it in dev_items if it["filename"].startswith(pref + "_")), None)
+    if item is None:
+        print(f"Warning: {pref} not found in dev_items")
+        continue
+    fname = item["filename"]
+    img_rgb = cv2.cvtColor(cv2.imread(item["image_path"]), cv2.COLOR_BGR2RGB)
+    gt_mask = cv2.imread(item["gt_mask_path"], cv2.IMREAD_GRAYSCALE)
+    h_i, w_i = img_rgb.shape[:2]
+
+    feat = extract_lab_gray_canny_candidates(img_rgb)
+    res_old = segment_egg_lab_gray_canny_grabcut(img_rgb)
+    lbl_audit = _audit_4_grabcut_labels(res_old["gc_trimap"], gt_mask)
+    m_old = compute_seg_metrics(res_old["final_mask"], gt_mask)
+    zero_reason = _diagnose_seed_zero_reason(res_old, feat)
+    verdict, cdist, gt_cc_n, pl_n, best_cc_iou = _verify_sam_target_alignment(res_old["final_mask"], res_old["candidates"], gt_mask, h_i, w_i)
+
+    print(f"\\n[{pref}] Focus: {goal_note} | Alignment: {verdict} (CentDist={cdist:.3f}, Final IoU={m_old['iou']:.4f})")
+    print(f"  Seed status     : {zero_reason}")
+    print(
+        f"  4-Label Pixels  : GC_FGD={lbl_audit['n_fgd']:,} px | GC_PR_FGD={lbl_audit['n_pr_fgd']:,} px | "
+        f"GC_PR_BGD={lbl_audit['n_pr_bgd']:,} px | GC_BGD={lbl_audit['n_bgd']:,} px "
+        f"(Sum={lbl_audit['n_fgd']+lbl_audit['n_pr_fgd']+lbl_audit['n_pr_bgd']+lbl_audit['n_bgd']:,} / {h_i*w_i:,})"
+    )
+    print(
+        f"  SAM2 Overlap    : SAM2 GT={lbl_audit['gt_px']:,} px | Definite FG overlap={lbl_audit['fgd_gt_ov']:,} px "
+        f"({lbl_audit['fgd_prec']*100:.1f}% of FGD seeds, {lbl_audit['fgd_rec']*100:.1f}% of SAM2 GT) | "
+        f"Probable FG overlap={lbl_audit['pr_fgd_gt_ov']:,} px | Combined (FGD+PR_FGD) overlap={lbl_audit['any_fg_gt_ov']:,} px"
+    )
+    print("  Extracted Candidates (Top 5):")
+    for c_row in res_old["candidates"][:5]:
+        c_gt_iou = compute_seg_metrics(c_row["mask"], gt_mask)["iou"]
+        sel_mark = "SELECTED" if c_row.get("selected", False) else "        "
+        print(
+            f"    {sel_mark} Cand#{c_row['label']} ({c_row['source']:<12}): "
+            f"area={c_row['area_frac']*100:5.1f}% | score={c_row['score']:.3f} | ell_IoU={c_row['ellipse_iou']:.2f} | "
+            f"sol={c_row['solidity']:.2f} | AR={c_row['aspect_ratio']:.2f} | dE={c_row['surround_dE']:.1f} | "
+            f"border={c_row['border_perim_frac']:.2f} | GT_IoU={c_gt_iou:.3f}"
+        )
+
+    step12_audit_data.append({
+        "prefix": pref,
+        "goal_note": goal_note,
+        "item": item,
+        "img_rgb": img_rgb,
+        "gt_mask": gt_mask,
+        "feat": feat,
+        "res_old": res_old,
+        "lbl_audit": lbl_audit,
+        "m_old": m_old,
+        "zero_reason": zero_reason,
+    })
+
+# STEP 2 VISUALIZATION: Display all 4 GrabCut labels separately for all 4 images
+fig, axes = plt.subplots(len(step12_audit_data), 6, figsize=(26, 4.2 * len(step12_audit_data)))
+if len(step12_audit_data) == 1:
+    axes = axes[np.newaxis, :]
+for r_idx, d in enumerate(step12_audit_data):
+    la = d["lbl_audit"]
+    sam_ov = create_egg_overlay(d["img_rgb"], d["gt_mask"], color=(0, 200, 255))
+
+    axes[r_idx, 0].imshow(d["img_rgb"]); axes[r_idx, 0].set_title(f"{d['prefix']}\\n{d['goal_note']}", fontsize=8.8, fontweight="bold"); axes[r_idx, 0].axis("off")
+    axes[r_idx, 1].imshow(la["fgd_mask"], cmap="Greens", vmin=0, vmax=1); axes[r_idx, 1].set_title(f"1. Definite FG (GC_FGD)\\n{la['n_fgd']:,} px | SAM2 Ov={la['fgd_gt_ov']:,} px ({la['fgd_prec']*100:.0f}%)", fontsize=8.5, color="darkgreen", fontweight="bold"); axes[r_idx, 1].axis("off")
+    axes[r_idx, 2].imshow(la["pr_fgd_mask"], cmap="YlGn", vmin=0, vmax=1); axes[r_idx, 2].set_title(f"2. Probable FG (GC_PR_FGD)\\n{la['n_pr_fgd']:,} px | SAM2 Ov={la['pr_fgd_gt_ov']:,} px", fontsize=8.5, color="olive", fontweight="bold"); axes[r_idx, 2].axis("off")
+    axes[r_idx, 3].imshow(la["pr_bgd_mask"], cmap="Oranges", vmin=0, vmax=1); axes[r_idx, 3].set_title(f"3. Probable BG (GC_PR_BGD)\\n{la['n_pr_bgd']:,} px", fontsize=8.5, color="darkorange", fontweight="bold"); axes[r_idx, 3].axis("off")
+    axes[r_idx, 4].imshow(la["bgd_mask"], cmap="gray", vmin=0, vmax=1); axes[r_idx, 4].set_title(f"4. Definite BG (GC_BGD)\\n{la['n_bgd']:,} px", fontsize=8.5, fontweight="bold"); axes[r_idx, 4].axis("off")
+    axes[r_idx, 5].imshow(sam_ov); axes[r_idx, 5].set_title(f"SAM 2 Reference\\nGT={la['gt_px']:,} px | Old IoU={d['m_old']['iou']:.3f}", fontsize=8.5, color="darkcyan", fontweight="bold"); axes[r_idx, 5].axis("off")
+
+plt.suptitle("Step 2 Audit: All Four GrabCut Labels Displayed Separately (Existing Pipeline)", fontsize=14, fontweight="bold")
+plt.tight_layout()
+plt.show()
+"""))
+
+    cells.append(code("""
+# ============================================================================
+# STEP 3 & STEP 4: FIX SEED PLACEMENT + RETEST ON THE 4 TARGET IMAGES
+# ============================================================================
+FIXED_SEED_CFG = {
+    **LGC_CFG,
+    # Explicit physical/geometric candidate reliability criteria (does not falsely drop real eggs near trays)
+    "rel_min_score": 0.36,
+    "rel_min_area_frac": 0.008,
+    "rel_max_area_frac": 0.80,
+    "rel_min_solidity": 0.68,
+    "rel_min_ellipse_iou": 0.45,
+    "rel_max_aspect_ratio": 2.95,
+    "rel_min_a_mean": 110.0,
+    "rel_max_std_L": 56.0,
+    "rel_min_edge_or_de": (0.20, 10.0),
+    # Step 3 Erosion seed generation parameters
+    "fixed_fg_erode_frac": 0.22,
+    "fixed_fg_erode_min_r": 3,
+    "fixed_fg_erode_max_r": 14,
+    "fixed_rim_min_inset_px": 2,
+    "fixed_dist_fallback_frac": 0.55,
+    "fixed_halo_dilate_k": 21,
+}
+
+
+def assess_candidate_reliability(scored_cands, selected_mask, feat_bundle, cfg=None):
+    \"\"\"
+    Explicit reliability gate deciding whether the selected candidate is safe to seed GC_FGD.
+    Prevents locking Definite FG seeds onto unreliable background clutter/decoy blobs.
+    \"\"\"
+    c = FIXED_SEED_CFG if cfg is None else cfg
+    if not scored_cands or not np.any(selected_mask > 0):
+        return False, "No candidate region selected"
+
+    best = scored_cands[0]
+    afrac = float(best["area_frac"])
+    sol = float(best["solidity"])
+    ell_iou = float(best["ellipse_iou"])
+    ar = float(best["aspect_ratio"])
+    mean_a = float(best["mean_lab"][1])
+    std_L = float(np.std(feat_bundle["lab_f"][..., 0][best["mask"] > 0]))
+    dE = float(best["surround_dE"])
+    edge_sc = float(best["edge_score"]) * LGC_CFG["canny_support_scale"]
+    score = float(best["score"])
+    bfrac = float(best["border_perim_frac"])
+
+    reasons = []
+    if score < c["rel_min_score"]:
+        reasons.append(f"score {score:.3f} < {c['rel_min_score']:.2f}")
+    if afrac < c["rel_min_area_frac"] or afrac > c["rel_max_area_frac"]:
+        reasons.append(f"area {afrac*100:.1f}% out of range")
+    if sol < c["rel_min_solidity"]:
+        reasons.append(f"solidity {sol:.2f} < {c['rel_min_solidity']:.2f}")
+    if ell_iou < c["rel_min_ellipse_iou"]:
+        reasons.append(f"ellipse_iou {ell_iou:.2f} < {c['rel_min_ellipse_iou']:.2f}")
+    if ar > c["rel_max_aspect_ratio"]:
+        reasons.append(f"AR {ar:.2f} > {c['rel_max_aspect_ratio']:.2f}")
+    if mean_a < c["rel_min_a_mean"]:
+        reasons.append(f"green foliage a*={mean_a:.1f} < {c['rel_min_a_mean']:.0f}")
+    if std_L > c["rel_max_std_L"]:
+        reasons.append(f"textured interior std_L={std_L:.1f} > {c['rel_max_std_L']:.0f}")
+    if edge_sc < c["rel_min_edge_or_de"][0] and dE < c["rel_min_edge_or_de"][1]:
+        reasons.append(f"weak separation (edge={edge_sc:.2f}, dE={dE:.1f})")
+    if bfrac > 0.62 and ell_iou < 0.62:
+        reasons.append(f"border-spanning slab (border={bfrac:.2f})")
+
+    if reasons:
+        return False, "Unreliable: " + "; ".join(reasons)
+    return True, f"Reliable (score={score:.3f}, ell_IoU={ell_iou:.2f}, sol={sol:.2f}, dE={dE:.1f})"
+
+
+def generate_corrected_grabcut_seeds(selected_mask, is_reliable, cfg=None):
+    \"\"\"
+    Step 3 Corrected Seed Placement:
+      1. Clean minor interior highlight/Canny pinholes inside selected candidate (`_fill_internal_holes` + 5x5 close)
+         so cv2.erode() shrinks inward from the egg boundary rather than vanishing around specular dots.
+      2. If candidate is reliable:
+         - Definite foreground (GC_FGD): eroded inner core of selected egg candidate.
+         - Probable foreground (GC_PR_FGD): remaining candidate pixels outside eroded core.
+         - Probable background (GC_PR_BGD): transition halo outside candidate.
+         - Definite background (GC_BGD): far exterior outside halo.
+      3. If candidate is unreliable:
+         - Generate ZERO Definite foreground (GC_FGD) pixels; keep soft GC_PR_FGD only.
+    \"\"\"
+    c = FIXED_SEED_CFG if cfg is None else cfg
+    h_img, w_img = selected_mask.shape
+    gc_mask = np.full((h_img, w_img), cv2.GC_BGD, dtype=np.uint8)
+    if not np.any(selected_mask > 0):
+        return gc_mask, np.zeros_like(selected_mask)
+
+    # Seal minor interior highlights/Canny cuts inside candidate before erosion
+    cand_clean = cv2.morphologyEx(selected_mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    cand_filled = _fill_internal_holes(cand_clean)
+    cand_b = cand_filled > 0
+
+    hk = c["fixed_halo_dilate_k"]
+    halo = cv2.dilate(cand_filled, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (hk, hk)))
+    gc_mask[halo > 0] = cv2.GC_PR_BGD
+    gc_mask[cand_b] = cv2.GC_PR_FGD  # Full candidate initially Probable FG
+
+    if not is_reliable:
+        return gc_mask, cand_filled  # Step 3 rule: DO NOT generate Definite FG seeds if candidate is unreliable
+
+    # Inset minimum safety rim + adaptive morphological erosion per component
+    min_r = max(1, c["fixed_rim_min_inset_px"])
+    safe_rim = cv2.erode(cand_filled, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * min_r + 1, 2 * min_r + 1)))
+
+    num_l, labels, stats, _ = cv2.connectedComponentsWithStats(cand_b.astype(np.uint8), connectivity=8)
+    fg_core = np.zeros((h_img, w_img), dtype=np.uint8)
+    for lbl in range(1, num_l):
+        comp_area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if comp_area < 200:
+            continue
+        comp_m = np.where(labels == lbl, 255, 0).astype(np.uint8)
+        equiv_r = np.sqrt(comp_area / np.pi)
+        er = int(np.clip(c["fixed_fg_erode_frac"] * equiv_r, c["fixed_fg_erode_min_r"], c["fixed_fg_erode_max_r"]))
+        eroded = cv2.erode(comp_m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * er + 1, 2 * er + 1)))
+        min_core_target = max(60, int(0.08 * comp_area))
+        if int(np.sum(eroded > 0)) < min_core_target:
+            dist = cv2.distanceTransform((comp_m > 0).astype(np.uint8), cv2.DIST_L2, 5)
+            d_max = float(dist.max())
+            if d_max > float(min_r):
+                eroded = np.where((dist >= c["fixed_dist_fallback_frac"] * d_max) & (dist >= float(min_r)), 255, 0).astype(np.uint8)
+        eroded = cv2.bitwise_and(eroded, safe_rim)
+        fg_core[eroded > 0] = 255
+
+    # Definite FG = safe eroded core; Probable FG = remaining candidate region (already set to GC_PR_FGD)
+    gc_mask[fg_core > 0] = cv2.GC_FGD
+    return gc_mask, cand_filled
+
+
+def segment_egg_lgc_fixed_seeds(image_rgb, cfg=None):
+    \"\"\"Corrected Seed-Generation Pipeline for Step 3 & Step 4 comparison.\"\"\"
+    c = FIXED_SEED_CFG if cfg is None else cfg
+    feat_bundle = extract_lab_gray_canny_candidates(image_rgb, cfg=c)
+    scored_cands, selected_mask, _, best_score = select_and_validate_egg_candidate(image_rgb, feat_bundle, cfg=c)
+    is_reliable, rel_reason = assess_candidate_reliability(scored_cands, selected_mask, feat_bundle, cfg=c)
+    gc_init, cand_filled = generate_corrected_grabcut_seeds(selected_mask, is_reliable=is_reliable, cfg=c)
+    gc_trimap_vis = gc_init.copy()
+
+    if "run_grabcut_with_original_rgb" in globals():
+        final_mask = run_grabcut_with_original_rgb(image_rgb, gc_init, cand_filled, cfg=c)
+    else:
+        gc_work = gc_init.copy()
+        if np.any((gc_work == cv2.GC_FGD) | (gc_work == cv2.GC_PR_FGD)) and np.any((gc_work == cv2.GC_BGD) | (gc_work == cv2.GC_PR_BGD)):
+            bgd_m, fgd_m = np.zeros((1, 65), np.float64), np.zeros((1, 65), np.float64)
+            try:
+                cv2.grabCut(cv2.cvtColor(image_rgb, cv2.COLOR_RGB2BGR), gc_work, None, bgd_m, fgd_m, c["grabcut_iters"], cv2.GC_INIT_WITH_MASK)
+                raw_gc = np.where((gc_work == cv2.GC_FGD) | (gc_work == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
+            except Exception:
+                raw_gc = cand_filled.copy()
+        else:
+            raw_gc = cand_filled.copy()
+        final_mask = cv2.morphologyEx(_fill_internal_holes(raw_gc), cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (c["post_close_k"], c["post_close_k"])))
+
+    return {
+        "final_mask": final_mask,
+        "selected_mask": cand_filled,
+        "gc_trimap": gc_trimap_vis,
+        "is_reliable": is_reliable,
+        "rel_reason": rel_reason,
+        "best_score": best_score,
+        "candidates": scored_cands,
+    }
+
+
+# STEP 4: RETEST EXISTING vs CORRECTED SEED-GENERATION PIPELINE ON THE 4 TARGET IMAGES
+print("\\n=== STEP 4 RETEST: EXISTING PIPELINE (SEC 22) vs CORRECTED SEED-GENERATION PIPELINE ===")
+print(f"{'Image':<16} | {'Rel?':>4} | {'Old FGD px':>10} | {'New FGD px':>10} | {'Old Ov%':>7} | {'New Ov%':>7} | {'Old IoU':>7} | {'New IoU':>7} | {'Delta IoU':>9} | {'Old->New Dice'}")
+print("-" * 124)
+
+step4_rows = []
+for d in step12_audit_data:
+    pref = d["prefix"]
+    img_rgb = d["img_rgb"]
+    gt_mask = d["gt_mask"]
+    res_old = d["res_old"]
+    la_old = d["lbl_audit"]
+    m_old = d["m_old"]
+    dice_old = compute_seg_metrics(res_old["final_mask"], gt_mask)["dice"]
+
+    res_new = segment_egg_lgc_fixed_seeds(img_rgb)
+    la_new = _audit_4_grabcut_labels(res_new["gc_trimap"], gt_mask)
+    m_new = compute_seg_metrics(res_new["final_mask"], gt_mask)
+
+    rel_str = "YES" if res_new["is_reliable"] else "NO"
+    print(
+        f"{pref:<16} | {rel_str:>4} | {la_old['n_fgd']:>10,} | {la_new['n_fgd']:>10,} | "
+        f"{la_old['fgd_prec']*100:>6.1f}% | {la_new['fgd_prec']*100:>6.1f}% | "
+        f"{m_old['iou']:>7.4f} | {m_new['iou']:>7.4f} | {m_new['iou'] - m_old['iou']:>+9.4f} | "
+        f"{dice_old:.3f}->{m_new['dice']:.3f}"
+    )
+    print(f"   Reliability Check: {res_new['rel_reason']}")
+    print(
+        f"   New 4-Label Counts: FGD={la_new['n_fgd']:,} (SAM2 Ov={la_new['fgd_gt_ov']:,}) | "
+        f"PR_FGD={la_new['n_pr_fgd']:,} (SAM2 Ov={la_new['pr_fgd_gt_ov']:,}) | "
+        f"PR_BGD={la_new['n_pr_bgd']:,} | BGD={la_new['n_bgd']:,}"
+    )
+
+    step4_rows.append({
+        "prefix": pref,
+        "img_rgb": img_rgb,
+        "gt_mask": gt_mask,
+        "res_old": res_old,
+        "la_old": la_old,
+        "m_old": m_old,
+        "res_new": res_new,
+        "la_new": la_new,
+        "m_new": m_new,
+    })
+
+# Side-by-side visual comparison (Step 4) across the 4 images
+if "_colorize_gc_trimap" not in globals():
+    def _colorize_gc_trimap(gc_trimap):
+        vis = np.zeros((*gc_trimap.shape, 3), dtype=np.uint8)
+        vis[gc_trimap == cv2.GC_BGD] = [40, 20, 20]
+        vis[gc_trimap == cv2.GC_PR_BGD] = [245, 175, 45]
+        vis[gc_trimap == cv2.GC_PR_FGD] = [110, 200, 140]
+        vis[gc_trimap == cv2.GC_FGD] = [0, 255, 80]
+        return vis
+
+fig, axes = plt.subplots(len(step4_rows), 6, figsize=(26, 4.3 * len(step4_rows)))
+if len(step4_rows) == 1:
+    axes = axes[np.newaxis, :]
+for r_idx, row in enumerate(step4_rows):
+    tri_old = _colorize_gc_trimap(row["res_old"]["gc_trimap"])
+    tri_new = _colorize_gc_trimap(row["res_new"]["gc_trimap"])
+    ov_old = create_egg_overlay(row["img_rgb"], row["res_old"]["final_mask"], color=(255, 0, 0))
+    ov_new = create_egg_overlay(row["img_rgb"], row["res_new"]["final_mask"], color=(255, 0, 0))
+    ov_sam = create_egg_overlay(row["img_rgb"], row["gt_mask"], color=(0, 200, 255))
+
+    rel_lbl = "Reliable" if row["res_new"]["is_reliable"] else "Unreliable (0 FGD)"
+    axes[r_idx, 0].imshow(row["img_rgb"]); axes[r_idx, 0].set_title(f"{row['prefix']}\\n{rel_lbl}", fontsize=8.8, fontweight="bold"); axes[r_idx, 0].axis("off")
+    axes[r_idx, 1].imshow(tri_old); axes[r_idx, 1].set_title(f"Existing Seeds\\nFGD={row['la_old']['n_fgd']:,} Ov={row['la_old']['fgd_prec']*100:.0f}%", fontsize=8.5, color="darkorange", fontweight="bold"); axes[r_idx, 1].axis("off")
+    axes[r_idx, 2].imshow(ov_old); axes[r_idx, 2].set_title(f"Existing GrabCut\\nIoU={row['m_old']['iou']:.3f}", fontsize=8.5, color="navy", fontweight="bold"); axes[r_idx, 2].axis("off")
+    axes[r_idx, 3].imshow(tri_new); axes[r_idx, 3].set_title(f"Fixed Seeds (Step 3)\\nFGD={row['la_new']['n_fgd']:,} Ov={row['la_new']['fgd_prec']*100:.0f}%", fontsize=8.5, color="darkgreen", fontweight="bold"); axes[r_idx, 3].axis("off")
+    axes[r_idx, 4].imshow(ov_new); axes[r_idx, 4].set_title(f"Fixed GrabCut (Step 4)\\nIoU={row['m_new']['iou']:.3f} ({row['m_new']['iou']-row['m_old']['iou']:+.3f})", fontsize=8.5, color="purple", fontweight="bold"); axes[r_idx, 4].axis("off")
+    axes[r_idx, 5].imshow(ov_sam); axes[r_idx, 5].set_title(f"SAM 2 Reference\\nGT={row['la_new']['gt_px']:,} px", fontsize=8.5, color="darkcyan", fontweight="bold"); axes[r_idx, 5].axis("off")
+
+plt.suptitle("Step 4 Retest: Existing Pipeline vs. Corrected Seed-Generation Pipeline on 4 Target Images", fontsize=14, fontweight="bold")
+plt.tight_layout()
+plt.show()
+"""))
+
+    # =========================================================================
+    # SECTION 24: TASK 3 — HELD-OUT EVALUATION ON THE 32 EVAL IMAGES
+    # =========================================================================
+    cells.append(md("""
+---
+## 24. Task 3: Evaluation & Qualitative Analysis on Held-Out Eval Split (32 Images)
 
 Now we run our **HSV (Trial B)**, **LAB (Trial D)**, **`HSV + LAB + GrabCut` (Trial G)**, **`HSV + Canny + GrabCut` (Trial H)**, **`CLAHE -> HSV -> GrabCut` (Trial I)**, **`Exp C` (`HSV -> CC -> Validation -> Seed Refinement -> GrabCut`, No CLAHE)**, and (if validated in Phase 1) **`LAB + Gray + Canny -> Validation -> Seed Gen -> GrabCut`** once on the **32 strictly held-out Evaluation (`eval`) images**, treating Task 1 **SAM 2** masks as Ground Truth.
 
@@ -4516,10 +4949,10 @@ plt.show()
 """))
 
     # =========================================================================
-    # SECTION 24 & 25: TASK 4 PREVIEW & SUMMARY
+    # SECTION 25 & 26: TASK 4 PREVIEW & SUMMARY
     # =========================================================================
     cells.append(md("""
-### 24. Task 4: Video Tracking Architecture Preview
+### 25. Task 4: Video Tracking Architecture Preview
 For Task 4, the assigned YouTube video (`https://www.youtube.com/watch?v=Y4JyV94y2_A`) showcases spinning raw and boiled eggs.
 SAM 2 natively includes `SAM2VideoPredictor` with temporal memory attention to propagate masks across spinning video frames.
 """))
@@ -4531,12 +4964,12 @@ print("Task 4 ready to track individual eggs across the spinning video sequence!
 """))
 
     cells.append(md("""
-### 25. Summary & Assignment Roadmap
+### 26. Summary & Assignment Roadmap
 1. **Task 1 Completed**: Ground truth binary masks generated across all 160 images with SAM 2 (`sam2.1_hiera_large.pt`) + comparative study with Grounded-SAM 2 & Live SAM 3.
 2. **Leakage-Free 80:20 Split**: Clustered near-duplicate and same-scene images via dihedral dHash + `8×8×8` RGB histograms into `141` independent groups (`128` Dev / `32` Eval).
 3. **Task 2 Completed (`HSV + LAB`, Boundary Refinement & Seed Selection)**:
    - Kept **HSV** and **CIE LAB** as the two core approaches (archiving Random Walker variants to `archive/random_walker_experiments.py`).
-   - Audited the 10 worst Dev failures (Section 20), evaluated the 4-arm **HSV $\\to$ CC $\\to$ Candidate Validation $\\to$ Foreground Seed Refinement $\\to$ GrabCut** pipeline (Section 21), and tested **LAB + Grayscale + Canny $\\to$ Egg Candidate Selection + Shape Validation $\\to$ Foreground Seed Generation $\\to$ GrabCut** under the 10-worst Phase 1 gate (Section 22).
+   - Audited the 10 worst Dev failures (Section 20), evaluated the 4-arm **HSV $\\to$ CC $\\to$ Candidate Validation $\\to$ Foreground Seed Refinement $\\to$ GrabCut** pipeline (Section 21), tested **LAB + Grayscale + Canny $\\to$ Egg Candidate Selection + Shape Validation $\\to$ Foreground Seed Generation $\\to$ GrabCut** (Section 22), and audited/fixed the 4-label GrabCut seed placement on `not_damaged_134`, `147`, `121`, and `95` (Section 23).
 4. **Task 3 Completed**: Quantitative & qualitative evaluation on the `32` held-out Eval images against SAM 2 Ground Truth.
 5. **Task 4 Next**: Run multi-egg tracking on the spinning egg YouTube video.
 """))

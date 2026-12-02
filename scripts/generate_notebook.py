@@ -6571,15 +6571,665 @@ print(f"Successful Preservation (not_damaged_95 IoU): Before={_95_bef:.4f} -> Af
 """))
 
     # =========================================================================
-    # SECTION 27: TASK 3 — HELD-OUT EVALUATION ON THE 32 EVAL IMAGES
+    # SECTION 27: SHAPE-FIRST STEP 1 — 3D EGG SILHOUETTE DICTIONARY + FFT BASELINE
     # =========================================================================
     cells.append(md("""
 ---
-## 27. Task 3: Evaluation & Qualitative Analysis on Held-Out Eval Split (32 Images)
+## 27. Shape-First Step 1: Deterministic 3D Egg Dictionary & Oriented-Edge FFT Baseline
 
-Now we run our **HSV (Trial B)**, **LAB (Trial D)**, **`HSV + LAB + GrabCut` (Trial G)**, **`HSV + Canny + GrabCut` (Trial H)**, **`CLAHE -> HSV -> GrabCut` (Trial I)**, **`Exp C` (`HSV -> CC -> Validation -> Seed Refinement -> GrabCut`, No CLAHE)**, and (if validated in Phase 1) **`LAB + Gray + Canny -> Validation -> Seed Gen -> GrabCut`** once on the **32 strictly held-out Evaluation (`eval`) images**, treating Task 1 **SAM 2** masks as Ground Truth.
+Across Sections 20–26 we observed the fundamental bottleneck of pixel-first segmentation (`HSV`, `LAB`, `Canny`): on white-on-white, dark-backlit, or strongly shadowed eggs (`not_damaged_104`, `111`, `112`, `24`), thresholding yields `CandRec = 0.000`, so candidate selection and GrabCut never see the egg.
 
-This measures true zero-leakage generalization and highlights the exact qualitative failure modes for the Task 3 report.
+To address this step by step with **zero GT leakage** and **purely classical geometry**, we port and systematically refine a **shape-first 3D egg silhouette pipeline** across **Sections 27–29**:
+
+1. **Step 1 (Section 27 — Baseline Shape-First Port)**:
+   - Parameterize an egg as a solid of revolution: $r(z) = 0.74\\sqrt{1 - z^2}(1 + 0.12z)$, projected across 6 camera tilts (`0°–90°`), 18 in-plane rotations (`20°` step), 3 aspect stretches (`0.8, 1.0, 1.25`), and 7 scales (`L = 36..190` in `160×160` working resolution) $\\to$ **1,911 convex silhouette templates**.
+   - Compute 4 oriented `LAB` Sobel edge maps (with `sqrt` contrast compression so faint white-on-white edges contribute) on a `288×288` padded grid (`64px` border padding for frame-cropped eggs), match via batched FFT correlation (`torch.fft`), select top-4 via raw score threshold `>= 0.55 * best`, re-rank by `score * sqrt(L)`, and run baseline GrabCut.
+2. **Step 2 (Section 28 — Scale-Stratified Search & Multi-Cue Verification)**
+3. **Step 3 (Section 29 — Shape-Bounded GrabCut & Full 128-Dev Benchmark)**
+"""))
+
+    cells.append(code("""# ============================================================================
+# Section 27 — Shape-First Step 1: 3D Egg Dictionary + Oriented Edge FFT Baseline
+# ============================================================================
+import time as _time
+import torch as _torch
+
+SHAPE_CFG = {
+    "S": 160,
+    "P": 64,
+    "N": 288,
+    "NB": 4,
+    "MINVIS": 0.40,
+    "tilts": [0, 25, 45, 60, 75, 90],
+    "rots": list(range(0, 360, 20)),
+    "stretches": [0.8, 1.0, 1.25],
+    "lengths": [36, 48, 64, 84, 110, 145, 190],
+}
+
+def _egg_profile_3d(a=1.0, b=0.74, k=0.12, n=80):
+    u = np.linspace(-1.0, 1.0, n)
+    return u * a, b * np.sqrt(np.clip(1.0 - u ** 2, 0.0, None)) * (1.0 + k * u)
+
+def _egg_silhouette_from_tilt(tilt_deg):
+    z, r = _egg_profile_3d()
+    ph = np.linspace(0.0, 2.0 * np.pi, 48, endpoint=False)
+    X = np.stack([np.outer(r, np.cos(ph)).ravel(), np.outer(r, np.sin(ph)).ravel(), np.repeat(z, len(ph))], axis=1)
+    t = np.deg2rad(tilt_deg)
+    R = np.array([[1.0, 0.0, 0.0], [0.0, np.cos(t), -np.sin(t)], [0.0, np.sin(t), np.cos(t)]])
+    p = (X @ R.T)[:, [0, 2]]
+    p -= p.mean(axis=0)
+    return cv2.convexHull(p.astype(np.float32)).reshape(-1, 2)
+
+def _resample_egg_poly(poly, step=1.5):
+    poly_c = np.vstack([poly, poly[:1]])
+    seg = np.linalg.norm(np.diff(poly_c, axis=0), axis=1)
+    s = np.concatenate([[0.0], np.cumsum(seg)])
+    t = np.arange(0.0, s[-1], step)
+    pts = np.stack([np.interp(t, s, poly_c[:, 0]), np.interp(t, s, poly_c[:, 1])], axis=1)
+    tang = np.roll(pts, -1, axis=0) - np.roll(pts, 1, axis=0)
+    ang = np.arctan2(tang[:, 0], -tang[:, 1])
+    return pts.astype(np.float32), ang.astype(np.float32)
+
+def build_egg_silhouette_dictionary(cfg=SHAPE_CFG):
+    templates, seen = [], set()
+    base = {t: _egg_silhouette_from_tilt(t) for t in cfg["tilts"]}
+    nb, n_fft = cfg["NB"], cfg["N"]
+    for t in cfg["tilts"]:
+        for r in (cfg["rots"] if t < 90 else [0]):
+            for st in cfg["stretches"]:
+                for L in cfg["lengths"]:
+                    p = base[t] / 2.0 * float(L)
+                    c, s_ = np.cos(np.deg2rad(r)), np.sin(np.deg2rad(r))
+                    p = p @ np.array([[c, -s_], [s_, c]]).T
+                    p[:, 0] *= st
+                    key = tuple(np.round(p[::4], 0).ravel())
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    pts, ang = _resample_egg_poly(p)
+                    b = (np.round((ang % np.pi) / (np.pi / nb)).astype(np.int64)) % nb
+                    px, py = p[:, 0], p[:, 1]
+                    full_area = 0.5 * abs(float(np.dot(px, np.roll(py, 1)) - np.dot(py, np.roll(px, 1))))
+                    k = np.zeros((nb, n_fft, n_fft), np.float32)
+                    iy = (-np.round(pts[:, 1]).astype(np.int64)) % n_fft
+                    ix = (-np.round(pts[:, 0]).astype(np.int64)) % n_fft
+                    np.add.at(k, (b, iy, ix), 1.0)
+                    templates.append({
+                        "tilt": t, "rot": r, "stretch": st, "L": L,
+                        "poly": p.astype(np.float32),
+                        "pts": pts, "b": b, "npts": len(pts),
+                        "full_area": max(1.0, full_area),
+                        "kernel": k,
+                    })
+    return templates
+
+def compute_oriented_lab_edge_maps(image_rgb, cfg=SHAPE_CFG):
+    s, p, n_fft, nb = cfg["S"], cfg["P"], cfg["N"], cfg["NB"]
+    im = cv2.resize(image_rgb, (s, s), interpolation=cv2.INTER_AREA)
+    lab = cv2.GaussianBlur(cv2.cvtColor(im, cv2.COLOR_RGB2LAB).astype(np.float32), (0, 0), 1.0)
+    gx = np.stack([cv2.Sobel(lab[..., c], cv2.CV_32F, 1, 0) for c in range(3)])
+    gy = np.stack([cv2.Sobel(lab[..., c], cv2.CV_32F, 0, 1) for c in range(3)])
+    m = np.hypot(gx, gy)
+    c_best = m.argmax(axis=0)
+    gx_b = np.take_along_axis(gx, c_best[None], axis=0)[0]
+    gy_b = np.take_along_axis(gy, c_best[None], axis=0)[0]
+    mag = np.hypot(gx_b, gy_b)
+    mag_n = np.sqrt(np.clip(mag / (np.percentile(mag, 99) + 1e-6), 0.0, 1.0)).astype(np.float32)
+    th = np.arctan2(gy_b, gx_b) % np.pi
+    E = np.zeros((nb, n_fft, n_fft), np.float32)
+    k3 = np.ones((3, 3), np.uint8)
+    for b in range(nb):
+        d = np.abs(((th - b * np.pi / nb) + np.pi / 2.0) % np.pi - np.pi / 2.0)
+        w = mag_n * (np.clip(np.cos(d), 0.0, None) ** 4)
+        E[b, p:p + s, p:p + s] = cv2.dilate(w, k3)
+    return E, lab, mag_n
+
+def render_template_mask(T, x, y, out_hw, work_s=160):
+    oh, ow = out_hw
+    fx, fy = ow / float(work_s), oh / float(work_s)
+    poly = T["poly"].copy()
+    poly[:, 0] = (poly[:, 0] + float(x)) * fx
+    poly[:, 1] = (poly[:, 1] + float(y)) * fy
+    m = np.zeros((oh, ow), dtype=np.uint8)
+    cv2.fillPoly(m, [np.round(poly).astype(np.int32)], 1)
+    return m
+
+def _shape_baseline_grabcut(image_rgb, mask_bin):
+    m = (mask_bin > 0).astype(np.uint8)
+    area = int(m.sum())
+    if area < 50:
+        return m
+    k = max(3, int(np.sqrt(area) * 0.12))
+    ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    gm = np.full(m.shape, cv2.GC_BGD, dtype=np.uint8)
+    gm[cv2.dilate(m, ker, iterations=2) > 0] = cv2.GC_PR_BGD
+    gm[m > 0] = cv2.GC_PR_FGD
+    gm[cv2.erode(m, ker, iterations=2) > 0] = cv2.GC_FGD
+    bg_m, fg_m = np.zeros((1, 65), np.float64), np.zeros((1, 65), np.float64)
+    try:
+        cv2.grabCut(image_rgb, gm, None, bg_m, fg_m, 4, cv2.GC_INIT_WITH_MASK)
+    except cv2.error:
+        return m
+    out = np.isin(gm, [cv2.GC_FGD, cv2.GC_PR_FGD]).astype(np.uint8)
+    n_c, lbl, _, _ = cv2.connectedComponentsWithStats(out)
+    if n_c > 1:
+        best_c = max(range(1, n_c), key=lambda cid: int(((lbl == cid) & (m > 0)).sum()))
+        out = (lbl == best_c).astype(np.uint8)
+    return out
+
+def _sec27_load_dev_bundle():
+    lookup25 = {r["filename"]: r for r in sec25_dev_records} if "sec25_dev_records" in globals() else {}
+    bundle = []
+    for item in dev_items:
+        fn = item["filename"]
+        img_p = item.get("image_path") or summary_map[fn]["image_path"]
+        rgb = cv2.cvtColor(cv2.imread(img_p), cv2.COLOR_BGR2RGB)
+        gt_p = item.get("gt_mask_path") or item.get("mask_path") or summary_map[fn]["mask_path"]
+        raw = cv2.imread(gt_p, cv2.IMREAD_GRAYSCALE)
+        raw_bin = (raw > 127).astype(np.uint8)
+        if raw_bin.shape != rgb.shape[:2]:
+            raw_bin = cv2.resize(raw_bin, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_NEAREST)
+        if fn in lookup25:
+            is_inv = bool(lookup25[fn].get("polarity_inverted", False))
+        elif "dev_polarity_map" in globals() and fn in dev_polarity_map:
+            is_inv = bool(dev_polarity_map[fn].get("is_inverted", False))
+        elif "verify_polarity_multi_evidence" in globals():
+            pol = verify_polarity_multi_evidence(raw_bin, rgb)
+            is_inv = bool(pol.get("is_inverted", pol.get("inverted", False))) if isinstance(pol, dict) else (float(raw_bin.mean()) > 0.70)
+        else:
+            is_inv = float(raw_bin.mean()) > 0.70
+        gt_corr = (1 - raw_bin) if is_inv else raw_bin
+        E, lab_s, mag_s = compute_oriented_lab_edge_maps(rgb)
+        bundle.append({
+            "filename": fn, "item": item, "rgb": rgb, "gt_corr": gt_corr, "is_inv": is_inv,
+            "E": E, "lab_s": lab_s, "mag_s": mag_s,
+        })
+    return bundle
+
+print("Building 3D Egg Silhouette Dictionary...")
+SHAPE_TEMPLATES = build_egg_silhouette_dictionary(SHAPE_CFG)
+print(f"Built {len(SHAPE_TEMPLATES)} egg silhouette templates.")
+
+_dev_shape_cache = _sec27_load_dev_bundle()
+_t0 = _time.time()
+_fft_dev = _torch.device("cuda" if _torch.cuda.is_available() else "cpu")
+_S, _P, _N, _MINVIS = SHAPE_CFG["S"], SHAPE_CFG["P"], SHAPE_CFG["N"], SHAPE_CFG["MINVIS"]
+
+_FE = _torch.fft.rfft2(_torch.from_numpy(np.stack([d["E"] for d in _dev_shape_cache])).to(_fft_dev))
+_valid_mask = np.zeros((_N, _N), np.float32); _valid_mask[_P:_P + _S, _P:_P + _S] = 1.0
+_FV = _torch.fft.rfft2(_torch.from_numpy(_valid_mask).to(_fft_dev))
+
+# Extract BOTH Step 1 raw peaks and Step 2 scale-bucketed peaks in ONE FFT pass for efficiency!
+_step1_raw_peaks = [[] for _ in _dev_shape_cache]
+_scale_bucket_map = {36: 0, 48: 0, 64: 1, 84: 1, 110: 2, 145: 2, 190: 3}
+_step2_bucket_peaks = [[[] for _ in range(4)] for _ in _dev_shape_cache]
+
+with _torch.no_grad():
+    for ti, T in enumerate(SHAPE_TEMPLATES):
+        fk = _torch.fft.rfft2(_torch.from_numpy(T["kernel"]).to(_fft_dev))
+        resp = _torch.fft.irfft2((_FE * fk[None]).sum(dim=1), s=(_N, _N))
+        vis = _torch.fft.irfft2(_FV * fk.sum(dim=0), s=(_N, _N))
+        npts = float(T["npts"])
+        vis_frac = vis / max(1.0, npts)
+
+        # --- Step 1 scoring (faithful Handoff baseline: vis >= 0.25*npts, clamp min=0.40*npts) ---
+        sc1 = resp / _torch.clamp(vis, min=_MINVIS * npts)
+        sc1[:, vis < 0.25 * npts] = 0.0
+        r_nms1 = max(4, int(T["L"] * 0.30))
+        for _ in range(2):
+            v1, idx1 = sc1.view(len(_dev_shape_cache), -1).max(dim=1)
+            ys1 = (idx1 // _N).cpu().numpy(); xs1 = (idx1 % _N).cpu().numpy()
+            vs1 = v1.cpu().numpy()
+            for i in range(len(_dev_shape_cache)):
+                y, x = int(ys1[i]), int(xs1[i])
+                _step1_raw_peaks[i].append((float(vs1[i]), ti, x - _P, y - _P))
+                sc1[i, max(0, y - r_nms1):y + r_nms1, max(0, x - r_nms1):x + r_nms1] = 0.0
+
+        # --- Step 2 scoring (vis_frac >= 0.45, length-bucketed, visible-fraction weighted) ---
+        sc2_raw = resp / _torch.clamp(vis, min=0.55 * npts)
+        sc2_raw[:, vis_frac < 0.45] = 0.0
+        sc2_rank = sc2_raw * (0.40 + 0.60 * _torch.clamp(vis_frac[None], 0.0, 1.0))
+        r_nms2 = max(4, int(T["L"] * 0.28))
+        bid_bucket = _scale_bucket_map[T["L"]]
+        for _ in range(2):
+            v2, idx2 = sc2_rank.view(len(_dev_shape_cache), -1).max(dim=1)
+            ys2 = (idx2 // _N).cpu().numpy(); xs2 = (idx2 % _N).cpu().numpy()
+            vs2 = v2.cpu().numpy()
+            raw2 = sc2_raw[_torch.arange(len(_dev_shape_cache), device=_fft_dev), idx2 // _N, idx2 % _N].cpu().numpy()
+            vf2 = vis_frac[idx2 // _N, idx2 % _N].cpu().numpy()
+            for i in range(len(_dev_shape_cache)):
+                _step2_bucket_peaks[i][bid_bucket].append((
+                    float(vs2[i]), float(raw2[i]), float(vf2[i]), ti, int(xs2[i]) - _P, int(ys2[i]) - _P
+                ))
+                y, x = int(ys2[i]), int(xs2[i])
+                sc2_rank[i, max(0, y - r_nms2):y + r_nms2, max(0, x - r_nms2):x + r_nms2] = 0.0
+
+_fft_secs = _time.time() - _t0
+print(f"Matched {len(SHAPE_TEMPLATES)} templates across {len(_dev_shape_cache)} Dev images on {_fft_dev} in {_fft_secs:.1f}s")
+
+# Evaluate Step 1 faithfully across all 128 Dev images
+sec27_step1_records = []
+for i, d in enumerate(_dev_shape_cache):
+    rgb, gt_corr = d["rgb"], d["gt_corr"]
+    cand_list = sorted(_step1_raw_peaks[i], key=lambda c: -c[0])
+    dets, ms160 = [], []
+    for s, ti, x, y in cand_list:
+        if s < 0.55 * cand_list[0][0] or len(dets) >= 4:
+            break
+        m = render_template_mask(SHAPE_TEMPLATES[ti], x, y, (_S, _S), work_s=_S)
+        if any(int((m & q).sum()) / max(1, int((m | q).sum())) > 0.20 or int((m & q).sum()) > 0.50 * min(int(m.sum()), int(q.sum())) for q in ms160):
+            continue
+        dets.append((s * np.sqrt(SHAPE_TEMPLATES[ti]["L"]), s, ti, x, y))
+        ms160.append(m)
+
+    if dets:
+        _, raw_s, best_ti, bx, by = max(dets, key=lambda t: t[0])
+        tpl_mask = render_template_mask(SHAPE_TEMPLATES[best_ti], bx, by, rgb.shape[:2], work_s=_S)
+        gc_mask = _shape_baseline_grabcut(rgb, tpl_mask)
+    else:
+        best_ti, bx, by, raw_s = 0, 80, 80, 0.0
+        tpl_mask = np.zeros(rgb.shape[:2], dtype=np.uint8)
+        gc_mask = tpl_mask.copy()
+
+    m_tpl = _sec26_match_same_egg(tpl_mask, tpl_mask, gt_corr, min_gt_px=250)
+    m_gc = _sec26_match_same_egg(gc_mask, tpl_mask, gt_corr, min_gt_px=250)
+    sec27_step1_records.append({
+        "filename": d["filename"],
+        "tpl_mask": tpl_mask,
+        "gc_mask": gc_mask,
+        "best_ti": best_ti, "bx": bx, "by": by, "raw_s": raw_s,
+        "tpl_metrics": m_tpl["metrics"], "gc_metrics": m_gc["metrics"],
+        "gc_match": m_gc["status"],
+        "matched_gt": m_gc["matched_gt"],
+    })
+
+def _s27_avg(recs, key, sub="gc_metrics"):
+    return float(np.mean([r[sub][key] for r in recs])) if recs else 0.0
+
+_s1_nomatch = sum(1 for r in sec27_step1_records if r["gc_match"] != "MATCHED")
+_s1_hits = sum(1 for r in sec27_step1_records if r["gc_metrics"]["iou"] >= 0.50)
+_s1_95 = next((r["gc_metrics"]["iou"] for r in sec27_step1_records if "not_damaged_95" in r["filename"]), 0.0)
+print("\\n--- SECTION 27: SHAPE-FIRST STEP 1 BASELINE RESULTS (128 DEV IMAGES, SAME-EGG MATCHED) ---")
+print(f"Template Only -> Mean IoU={_s27_avg(sec27_step1_records,'iou','tpl_metrics'):.4f} | Mean Dice={_s27_avg(sec27_step1_records,'dice','tpl_metrics'):.4f}")
+print(f"Step 1 + GC   -> Mean IoU={_s27_avg(sec27_step1_records,'iou'):.4f} | Mean Dice={_s27_avg(sec27_step1_records,'dice'):.4f} | BF1={_s27_avg(sec27_step1_records,'bf1'):.4f}")
+print(f"Detections (IoU>=0.50)={_s1_hits}/128 | NO_MATCH={_s1_nomatch}/128 | not_damaged_95 IoU={_s1_95:.4f}")
+"""))
+
+    # =========================================================================
+    # SECTION 28: SHAPE-FIRST STEP 2 — SCALE-STRATIFIED POOL + VERIFICATION
+    # =========================================================================
+    cells.append(md("""
+---
+## 28. Shape-First Step 2: Scale-Stratified Candidate Search & 6-Cue Verification
+
+Audit of Step 1 revealed two clear bottlenecks in the baseline template selector:
+1. **Small-loop crowding (`L = 36` clutter)**: Normalization by raw edge length allows tiny textured strips/ash patches to saturate raw correlation and push medium/large eggs out during the `0.55 * best` Top-4 NMS cut.
+2. **Off-canvas sliver exploits**: Huge templates (`L = 190`) centered outside the frame can graze one uniform wall edge and gain a `sqrt(L)` bonus despite covering very little of an actual egg.
+
+In **Step 2**, we preserve **all 4 scale buckets** (`{36,48}`, `{64,84}`, `{110,145}`, `{190}`, up to 5 non-overlapping peaks per bucket $\\to$ up to 20 multi-scale candidates/image) and re-rank via `verify_shape_candidate_score`:
+- `in_frame_ratio >= 0.45` guard against off-canvas wall corners;
+- **Outline support continuity** (`hits > 0.24` fraction along the visible egg perimeter);
+- **Rim-vs-interior gradient contrast** (penalizing textured clutter like grass/ash/printed lids);
+- **2D quadratic dome shading residual** on interior `LAB-L` (convex 3D egg surface fits a smooth quadratic dome);
+- **Inside vs. 11px ring `LAB` `ΔE` contrast** (rejecting zero-contrast uniform background regions);
+- **Visible effective diameter scaling** with mild small-clutter suppression below `4.5%` frame area.
+"""))
+
+    cells.append(code("""# ============================================================================
+# Section 28 — Shape-First Step 2: Scale-Stratified + 6-Cue Verification Re-Rank
+# ============================================================================
+
+def verify_shape_candidate_score(T, x, y, raw_edge_score, vis_frac, E, lab_s, mag_s, cfg=SHAPE_CFG):
+    s, p_pad = cfg["S"], cfg["P"]
+    m = render_template_mask(T, x, y, (s, s), work_s=s)
+    area = int(m.sum())
+    if area < 60:
+        return 0.0, {}
+    m_b = (m > 0)
+    area_frac = area / float(s * s)
+    in_frame_ratio = min(1.0, area / max(1.0, float(T["full_area"])))
+    if in_frame_ratio < 0.45:
+        return 0.0, {}
+
+    # 1. Perimeter edge continuity along visible outline points
+    px = np.round(T["pts"][:, 0] + float(x)).astype(int)
+    py = np.round(T["pts"][:, 1] + float(y)).astype(int)
+    in_b = (px >= 0) & (px < s) & (py >= 0) & (py < s)
+    if int(in_b.sum()) < 12:
+        return 0.0, {}
+    hits = E[T["b"][in_b], p_pad + py[in_b], p_pad + px[in_b]]
+    support_frac = float((hits > 0.24).mean())
+    rim_mean = float(hits.mean())
+
+    # 2. Interior smoothness vs rim edge strength (3px-eroded interior core)
+    k7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    core = (cv2.erode(m, k7, iterations=1) > 0)
+    inner_grad = float(mag_s[core].mean()) if int(core.sum()) >= 20 else float(mag_s[m_b].mean())
+    rim_contrast = rim_mean / (inner_grad + 0.18)
+
+    # 3. 2D quadratic dome shading residual on LAB-L inside candidate
+    l_ch = lab_s[:, :, 0]
+    ys, xs = np.nonzero(core if int(core.sum()) >= 35 else m_b)
+    if len(xs) >= 35:
+        xn = (xs - xs.mean()) / max(1.0, xs.std() + 1e-3)
+        yn = (ys - ys.mean()) / max(1.0, ys.std() + 1e-3)
+        A = np.column_stack([xn * xn, yn * yn, xn * yn, xn, yn, np.ones_like(xn)])
+        yv = l_ch[ys, xs]
+        coef, *_ = np.linalg.lstsq(A, yv, rcond=None)
+        resid_std = float(np.std(yv - A @ coef))
+        dome_score = 1.0 / (1.0 + resid_std / 18.0)
+    else:
+        resid_std, dome_score = 20.0, 0.70
+
+    # 4. Inside vs 11px ring LAB dE contrast
+    k11 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    ring = (cv2.dilate(m, k11, iterations=1) > 0) & (~m_b)
+    dE = float(np.linalg.norm(lab_s[m_b].mean(axis=0) - lab_s[ring].mean(axis=0))) if int(ring.sum()) >= 20 else 0.0
+    contrast_w = min(1.25, 0.25 + dE / 28.0)
+
+    # 5. Calibrated visible-diameter scaling (anti tiny-stripe AND anti oversized-frame bias)
+    eff_diam = 2.0 * np.sqrt(area / np.pi)
+    size_w = (np.clip(eff_diam, 28.0, 122.0) / 80.0) ** 0.56
+    if area_frac < 0.045:
+        size_w *= 0.64
+    vis_w = 0.45 + 0.55 * min(float(vis_frac), in_frame_ratio)
+
+    score = float(
+        raw_edge_score
+        * size_w
+        * vis_w
+        * (0.30 + 0.70 * support_frac)
+        * min(1.30, 0.45 + 0.45 * rim_contrast)
+        * dome_score
+        * contrast_w
+    )
+    info = {
+        "support_frac": support_frac, "rim_contrast": rim_contrast,
+        "dome_resid": resid_std, "dE": dE, "eff_diam": float(eff_diam),
+    }
+    return score, info
+
+def select_step2_verified_candidates(bucket_peaks, E, lab_s, mag_s, cfg=SHAPE_CFG):
+    s = cfg["S"]
+    pool = []
+    for b_id in range(4):
+        sb = sorted(bucket_peaks[b_id], key=lambda d: -d[0])
+        if not sb:
+            continue
+        taken, ms_b = 0, []
+        for rank_s, raw_s, vf, ti, x, y in sb:
+            if rank_s < 0.45 * sb[0][0] or taken >= 5:
+                break
+            m = render_template_mask(SHAPE_TEMPLATES[ti], x, y, (s, s), work_s=s)
+            if any(int((m & q).sum()) / max(1, int((m | q).sum())) > 0.35 for q in ms_b):
+                continue
+            vs, vinfo = verify_shape_candidate_score(SHAPE_TEMPLATES[ti], x, y, raw_s, vf, E, lab_s, mag_s, cfg=cfg)
+            pool.append({
+                "vscore": vs, "raw_s": raw_s, "vis_frac": vf,
+                "ti": ti, "x": x, "y": y, "mask_160": m, "info": vinfo,
+            })
+            ms_b.append(m)
+            taken += 1
+    pool.sort(key=lambda d: -d["vscore"])
+    return pool
+
+sec28_step2_records = []
+for i, d in enumerate(_dev_shape_cache):
+    rgb, gt_corr = d["rgb"], d["gt_corr"]
+    pool = select_step2_verified_candidates(_step2_bucket_peaks[i], d["E"], d["lab_s"], d["mag_s"])
+    if pool:
+        top = pool[0]
+        tpl_mask = render_template_mask(SHAPE_TEMPLATES[top["ti"]], top["x"], top["y"], rgb.shape[:2], work_s=SHAPE_CFG["S"])
+        gc_mask = _shape_baseline_grabcut(rgb, tpl_mask)
+        best_vscore = top["vscore"]
+        sel_ti, sx, sy = top["ti"], top["x"], top["y"]
+    else:
+        best_vscore, sel_ti, sx, sy = 0.0, 0, 80, 80
+        tpl_mask = np.zeros(rgb.shape[:2], dtype=np.uint8)
+        gc_mask = tpl_mask.copy()
+
+    m_tpl = _sec26_match_same_egg(tpl_mask, tpl_mask, gt_corr, min_gt_px=250)
+    m_gc = _sec26_match_same_egg(gc_mask, tpl_mask, gt_corr, min_gt_px=250)
+    sec28_step2_records.append({
+        "filename": d["filename"], "pool": pool, "vscore": best_vscore,
+        "sel_ti": sel_ti, "sx": sx, "sy": sy,
+        "tpl_mask": tpl_mask, "gc_mask": gc_mask,
+        "tpl_metrics": m_tpl["metrics"], "gc_metrics": m_gc["metrics"],
+        "gc_match": m_gc["status"], "matched_gt": m_gc["matched_gt"],
+    })
+
+_s2_nomatch = sum(1 for r in sec28_step2_records if r["gc_match"] != "MATCHED")
+_s2_hits = sum(1 for r in sec28_step2_records if r["gc_metrics"]["iou"] >= 0.50)
+_s2_95 = next((r["gc_metrics"]["iou"] for r in sec28_step2_records if "not_damaged_95" in r["filename"]), 0.0)
+_rescued = sum(1 for a, b in zip(sec27_step1_records, sec28_step2_records) if a["gc_metrics"]["iou"] < 0.50 and b["gc_metrics"]["iou"] >= 0.50)
+_lost = sum(1 for a, b in zip(sec27_step1_records, sec28_step2_records) if a["gc_metrics"]["iou"] >= 0.50 and b["gc_metrics"]["iou"] < 0.50)
+
+print("\\n--- SECTION 28: SHAPE-FIRST STEP 2 RESULTS VS STEP 1 (128 DEV IMAGES, SAME-EGG MATCHED) ---")
+print(f"Step 2 Template -> Mean IoU={_s27_avg(sec28_step2_records,'iou','tpl_metrics'):.4f} (vs Step 1: {_s27_avg(sec27_step1_records,'iou','tpl_metrics'):.4f})")
+print(f"Step 2 + GC     -> Mean IoU={_s27_avg(sec28_step2_records,'iou'):.4f} | Dice={_s27_avg(sec28_step2_records,'dice'):.4f} | BF1={_s27_avg(sec28_step2_records,'bf1'):.4f}")
+print(f"Detections (IoU>=0.50): {_s1_hits} -> {_s2_hits}/128 | Rescued={_rescued}, Lost={_lost} | NO_MATCH: {_s1_nomatch} -> {_s2_nomatch} | not_damaged_95 IoU={_s2_95:.4f}")
+"""))
+
+    # =========================================================================
+    # SECTION 29: SHAPE-FIRST STEP 3 — SHAPE-BOUNDED GRABCUT + 128-DEV BENCHMARK
+    # =========================================================================
+    cells.append(md("""
+---
+## 29. Shape-First Step 3: Shape-Bounded GrabCut & Full 128-Dev Progressive Comparison
+
+Even when Step 2 accurately detects an egg (`not_damaged_24`), unconstrained GrabCut with wide morphological dilations (`2×` large kernel) can flood into dark shadows or matching-tone surfaces.
+
+In **Step 3**, we refine the verified shape candidate using **Shape-Bounded GrabCut (`refine_shape_with_bounded_grabcut`)**:
+- **`GC_FGD`**: Distance-transform interior core (`dist >= 0.45 * max_dist`) safely inside the matched silhouette.
+- **`GC_PR_FGD`**: Remaining matched egg silhouette.
+- **`GC_PR_BGD`**: Tight `15×15` outer transition halo up to a **`1.15×` dilated shape envelope**.
+- **`GC_BGD`**: Hard-locked outside the `1.15×` envelope so GrabCut snaps boundaries cleanly without shadow flooding, with a geometric consistency fallback (`IoU(gc, tpl) >= 0.50` and area ratio within `[0.55, 1.30]`) to the verified silhouette when GrabCut drifts.
+
+Finally, we also benchmark a zero-leakage **Step 3B Hybrid (`Shape-First Step 3` + `Section 25 Fallback`)** and visualize rescues across hard Dev cases.
+"""))
+
+    cells.append(code("""# ============================================================================
+# Section 29 — Shape-First Step 3: Shape-Bounded GrabCut & 128-Dev Benchmark
+# ============================================================================
+
+def refine_shape_with_bounded_grabcut(image_rgb, tpl_mask_full):
+    m = (tpl_mask_full > 0).astype(np.uint8)
+    h, w = m.shape
+    area = int(m.sum())
+    if area < 120:
+        return m, "too_small"
+
+    dist = cv2.distanceTransform(m, cv2.DIST_L2, 5)
+    max_d = float(dist.max())
+    if max_d < 3.0:
+        return m, "thin_fallback"
+
+    # Tight outer shape envelope (1.15x dilated from template silhouette) prevents shadow flood!
+    env_r = max(5, int(round(0.15 * max_d))) | 1
+    k_env = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (env_r * 2 + 1, env_r * 2 + 1))
+    k15 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    outer_env = ((cv2.dilate(m, k_env, iterations=1) > 0) | (cv2.dilate(m, k15, iterations=1) > 0))
+    halo_ring = outer_env & (m == 0)
+
+    k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    fg_safe = ((dist >= 0.45 * max_d) & (m > 0)).astype(np.uint8)
+    if int(fg_safe.sum()) < 60:
+        fg_safe = cv2.erode(m, k5, iterations=1)
+    pr_fgd = (m > 0) & (fg_safe == 0)
+
+    gm = np.full((h, w), cv2.GC_BGD, dtype=np.uint8)
+    gm[halo_ring] = cv2.GC_PR_BGD
+    gm[pr_fgd] = cv2.GC_PR_FGD
+    gm[fg_safe > 0] = cv2.GC_FGD
+
+    bg_m, fg_m = np.zeros((1, 65), np.float64), np.zeros((1, 65), np.float64)
+    try:
+        cv2.grabCut(image_rgb, gm, None, bg_m, fg_m, 4, cv2.GC_INIT_WITH_MASK)
+    except cv2.error:
+        return m, "gc_err_fallback"
+
+    raw_gc = (np.isin(gm, [cv2.GC_FGD, cv2.GC_PR_FGD]) & outer_env).astype(np.uint8)
+    raw_gc = _fill_internal_holes(raw_gc)
+    n_c, lbl, _, _ = cv2.connectedComponentsWithStats(raw_gc)
+    if n_c <= 1:
+        return m, "empty_gc_fallback"
+    best_c = max(range(1, n_c), key=lambda cid: int(((lbl == cid) & (m > 0)).sum()))
+    out = (lbl == best_c).astype(np.uint8)
+
+    # Geometric plausibility guard: reject runaway bleed or collapsed masks relative to verified silhouette
+    gc_area = int(out.sum())
+    ov = int(((out > 0) & (m > 0)).sum()) / max(1, int(((out > 0) | (m > 0)).sum()))
+    area_ratio = gc_area / max(1.0, float(area))
+    if ov < 0.50 or area_ratio < 0.55 or area_ratio > 1.30:
+        return m, f"tpl_guard(ov={ov:.2f},ar={area_ratio:.2f})"
+    return out, "bounded_gc_ok"
+
+def run_shape_first_step3_batch(rgb_list, templates=SHAPE_TEMPLATES, cfg=SHAPE_CFG):
+    s, p_pad, n_fft = cfg["S"], cfg["P"], cfg["N"]
+    _dev = _torch.device("cuda" if _torch.cuda.is_available() else "cpu")
+    feats = [compute_oriented_lab_edge_maps(im, cfg=cfg) for im in rgb_list]
+    FE = _torch.fft.rfft2(_torch.from_numpy(np.stack([f[0] for f in feats])).to(_dev))
+    vm = np.zeros((n_fft, n_fft), np.float32); vm[p_pad:p_pad + s, p_pad:p_pad + s] = 1.0
+    FV = _torch.fft.rfft2(_torch.from_numpy(vm).to(_dev))
+    bmap = {36: 0, 48: 0, 64: 1, 84: 1, 110: 2, 145: 2, 190: 3}
+    all_buckets = [[[] for _ in range(4)] for _ in rgb_list]
+    with _torch.no_grad():
+        for ti, T in enumerate(templates):
+            fk = _torch.fft.rfft2(_torch.from_numpy(T["kernel"]).to(_dev))
+            resp = _torch.fft.irfft2((FE * fk[None]).sum(dim=1), s=(n_fft, n_fft))
+            vis = _torch.fft.irfft2(FV * fk.sum(dim=0), s=(n_fft, n_fft))
+            npts = float(T["npts"])
+            vis_frac = vis / max(1.0, npts)
+            sc_raw = resp / _torch.clamp(vis, min=0.55 * npts)
+            sc_raw[:, vis_frac < 0.45] = 0.0
+            sc_rank = sc_raw * (0.40 + 0.60 * _torch.clamp(vis_frac[None], 0.0, 1.0))
+            r_nms = max(4, int(T["L"] * 0.28))
+            bid_b = bmap[T["L"]]
+            for _ in range(2):
+                vals, idx = sc_rank.view(len(rgb_list), -1).max(dim=1)
+                ys = (idx // n_fft).cpu().numpy(); xs = (idx % n_fft).cpu().numpy()
+                vs = vals.cpu().numpy()
+                raw_v = sc_raw[_torch.arange(len(rgb_list), device=_dev), idx // n_fft, idx % n_fft].cpu().numpy()
+                vf_v = vis_frac[idx // n_fft, idx % n_fft].cpu().numpy()
+                for i in range(len(rgb_list)):
+                    y, x = int(ys[i]), int(xs[i])
+                    all_buckets[i][bid_b].append((float(vs[i]), float(raw_v[i]), float(vf_v[i]), ti, x - p_pad, y - p_pad))
+                    sc_rank[i, max(0, y - r_nms):y + r_nms, max(0, x - r_nms):x + r_nms] = 0.0
+    outs = []
+    for i, rgb in enumerate(rgb_list):
+        E, lab_s, mag_s = feats[i]
+        pool = select_step2_verified_candidates(all_buckets[i], E, lab_s, mag_s, cfg=cfg)
+        if not pool:
+            z = np.zeros(rgb.shape[:2], dtype=np.uint8)
+            outs.append({"final_mask": z, "tpl_mask": z, "vscore": 0.0, "mode": "no_cand", "info": {}})
+        else:
+            top = pool[0]
+            tpl_m = render_template_mask(templates[top["ti"]], top["x"], top["y"], rgb.shape[:2], work_s=s)
+            fin_m, mode = refine_shape_with_bounded_grabcut(rgb, tpl_m)
+            outs.append({"final_mask": fin_m, "tpl_mask": tpl_m, "vscore": top["vscore"], "mode": mode, "info": top["info"]})
+    return outs
+
+def run_shape_first_step3_single(image_rgb, templates=SHAPE_TEMPLATES, cfg=SHAPE_CFG):
+    return run_shape_first_step3_batch([image_rgb], templates=templates, cfg=cfg)[0]
+
+# Evaluate Step 3 + Step 3B Hybrid across all 128 cached Dev images (no repeated FFT needed!)
+sec29_step3_records = []
+sec29_hybrid_records = []
+sec25_cmp_records = []
+_sec25_map = {r["filename"]: r for r in sec25_dev_records} if "sec25_dev_records" in globals() else {}
+
+for i, d in enumerate(_dev_shape_cache):
+    rgb, gt_corr = d["rgb"], d["gt_corr"]
+    s2 = sec28_step2_records[i]
+    fin3, gc_mode = refine_shape_with_bounded_grabcut(rgb, s2["tpl_mask"])
+    m3 = _sec26_match_same_egg(fin3, s2["tpl_mask"], gt_corr, min_gt_px=250)
+    sec29_step3_records.append({
+        "filename": d["filename"], "tpl_mask": s2["tpl_mask"], "final_mask": fin3,
+        "gc_mode": gc_mode, "vscore": s2["vscore"],
+        "metrics": m3["metrics"], "match_status": m3["status"], "matched_gt": m3["matched_gt"],
+    })
+
+    # Section 25 baseline on exact same polarity-corrected GT for fair head-to-head comparison
+    out25 = run_existing_or_improved_with_same_grabcut(rgb, improved=True)
+    m25 = _sec26_match_same_egg(out25["final_mask"], out25["selected_mask"], gt_corr, min_gt_px=250)
+    sec25_cmp_records.append({
+        "filename": d["filename"], "final_mask": out25["final_mask"],
+        "metrics": m25["metrics"], "match_status": m25["status"],
+    })
+
+    # Zero-leakage Step 3B Hybrid: use Step 3 when vscore & edge support are strong, else fall back to Section 25
+    top_info = s2["pool"][0]["info"] if s2["pool"] else {}
+    shape_conf_ok = (s2["vscore"] >= 0.14) and (top_info.get("support_frac", 0.0) >= 0.30)
+    if shape_conf_ok or not bool(out25.get("is_reliable", False)):
+        hyb_mask, hyb_sel, hyb_route = fin3, s2["tpl_mask"], "shape_step3"
+    else:
+        hyb_mask, hyb_sel, hyb_route = out25["final_mask"], out25["selected_mask"], "sec25_fallback"
+    mh = _sec26_match_same_egg(hyb_mask, hyb_sel, gt_corr, min_gt_px=250)
+    sec29_hybrid_records.append({
+        "filename": d["filename"], "final_mask": hyb_mask, "route": hyb_route,
+        "metrics": mh["metrics"], "match_status": mh["status"],
+    })
+
+def _s29_row(label, recs):
+    ious = [r["metrics"]["iou"] for r in recs]
+    dices = [r["metrics"]["dice"] for r in recs]
+    precs = [r["metrics"]["precision"] for r in recs]
+    recs_r = [r["metrics"]["recall"] for r in recs]
+    bf1s = [r["metrics"]["bf1"] for r in recs]
+    nom = sum(1 for r in recs if r["match_status"] != "MATCHED")
+    ge85 = sum(1 for x in ious if x >= 0.85)
+    p95 = next((r["metrics"]["iou"] for r in recs if "not_damaged_95" in r["filename"]), 0.0)
+    print(f"{label:<34} | {np.mean(ious):>7.4f} | {np.median(ious):>7.4f} | {np.mean(dices):>7.4f} | {np.mean(bf1s):>6.4f} | {np.mean(precs):>5.3f}/{np.mean(recs_r):<5.3f} | {ge85:>3d}/128 | {nom:>4d} | {p95:>6.4f}")
+
+print("\\n--- FULL 128 DEV PROGRESSION: SECTION 25 vs SHAPE STEP 1 -> STEP 2 -> STEP 3 -> HYBRID ---")
+print(f"{'Pipeline':<34} | {'MeanIoU':>7} | {'Med IoU':>7} | {'Dice':>7} | {'BF1':>6} | {'Prec / Rec':>11} | {'>=0.85':>7} | {'NoMt':>4} | {'img95':>6}")
+print("-" * 114)
+_s29_row("Sec 25: LAB+Canny+ImprovedSel+GC", sec25_cmp_records)
+_s29_row("Shape Step 1: Raw FFT Baseline", [{"filename": r["filename"], "metrics": r["gc_metrics"], "match_status": r["gc_match"]} for r in sec27_step1_records])
+_s29_row("Shape Step 2: Strat+Verify+RawGC", [{"filename": r["filename"], "metrics": r["gc_metrics"], "match_status": r["gc_match"]} for r in sec28_step2_records])
+_s29_row("Shape Step 3: +Shape-Bounded GC", sec29_step3_records)
+_s29_row("Shape Step 3B: Shape + Sec25 Hyb", sec29_hybrid_records)
+
+# Visualize Step-by-Step Progression on Hard Valid-GT Cases (24, 14, 104, 111, 112, 127, 136, 95)
+_showcase_nums = ["not_damaged_24_", "not_damaged_14_", "not_damaged_104_", "not_damaged_111_", "not_damaged_112_", "not_damaged_127_", "not_damaged_136_", "not_damaged_95_"]
+_show_idxs = [i for i, d in enumerate(_dev_shape_cache) if any(k in d["filename"] for k in _showcase_nums)]
+if _show_idxs:
+    fig, axes = plt.subplots(len(_show_idxs), 6, figsize=(25, 3.8 * len(_show_idxs)))
+    if len(_show_idxs) == 1:
+        axes = np.expand_dims(axes, axis=0)
+    _hdrs = ["1. Original", "2. Corrected SAM2 GT", "3. Sec 25 Baseline", "4. Shape Step 1", "5. Shape Step 2 Tpl", "6. Shape Step 3 Final"]
+    for ci, ht in enumerate(_hdrs):
+        axes[0, ci].set_title(ht, fontsize=11, fontweight="bold")
+    for ri, di in enumerate(_show_idxs):
+        d = _dev_shape_cache[di]
+        rgb = d["rgb"]; gt = sec29_step3_records[di]["matched_gt"]
+        r25, r1, r2, r3 = sec25_cmp_records[di], sec27_step1_records[di], sec28_step2_records[di], sec29_step3_records[di]
+        panels = [
+            (rgb, d["filename"].split("_jpg")[0]),
+            (create_egg_overlay(rgb, gt, color=(40, 220, 90)), f"InvGT={d['is_inv']}"),
+            (create_egg_overlay(rgb, r25["final_mask"], color=(255, 165, 0)), f"IoU={r25['metrics']['iou']:.3f}"),
+            (create_egg_overlay(rgb, r1["gc_mask"], color=(255, 70, 70)), f"Step1 IoU={r1['gc_metrics']['iou']:.3f}"),
+            (create_egg_overlay(rgb, r2["tpl_mask"], color=(0, 200, 255)), f"Tpl IoU={r2['tpl_metrics']['iou']:.3f}"),
+            (create_boundary_error_map(rgb, r3["final_mask"], gt), f"Step3 IoU={r3['metrics']['iou']:.3f} ({r3['gc_mode'][:12]})"),
+        ]
+        for ci, (im_v, lbl) in enumerate(panels):
+            axes[ri, ci].imshow(im_v)
+            axes[ri, ci].set_xlabel(lbl, fontsize=9)
+            axes[ri, ci].set_xticks([]); axes[ri, ci].set_yticks([])
+    plt.tight_layout()
+    plt.show()
+"""))
+
+    # =========================================================================
+    # SECTION 30: TASK 3 — HELD-OUT EVALUATION ON THE 32 EVAL IMAGES
+    # =========================================================================
+    cells.append(md("""
+---
+## 30. Task 3: Evaluation & Qualitative Analysis on Held-Out Eval Split (32 Images)
+
+Now we run our **HSV (Trial B)**, **LAB (Trial D)**, **`HSV + LAB + GrabCut` (Trial G)**, **`HSV + Canny + GrabCut` (Trial H)**, **`CLAHE -> HSV -> GrabCut` (Trial I)**, **`Exp C` (`HSV -> CC -> Validation -> Seed Refinement -> GrabCut`, No CLAHE)**, **`Section 25`**, and our new **Shape-First Step 3 (`3D Egg Dictionary + 6-Cue Verification + Shape-Bounded GrabCut`)** + **Step 3B Hybrid** once on the **32 strictly held-out Evaluation (`eval`) images**, treating Task 1 **SAM 2** masks as Ground Truth.
+
+This measures true zero-leakage generalization and highlights the exact qualitative improvements and remaining failure modes for the Task 3 report.
 """))
 
     cells.append(code("""
@@ -6700,6 +7350,32 @@ if "run_existing_or_improved_with_same_grabcut" in globals():
         _ms_e["area_ratio"] = float(np.sum(_rs["final_mask"] > 0)) / max(1, int(np.sum(_gt_e > 0)))
         eval_s25_m.append(_ms_e)
     print(f"{'Sec 25: Improved CandSel (Matched Egg)':<44} | {_avg(eval_s25_m, 'iou'):>6.4f} | {_avg(eval_s25_m, 'dice'):>6.4f} | {_avg(eval_s25_m, 'precision'):>6.4f} | {_avg(eval_s25_m, 'recall'):>6.4f} | {_avg(eval_s25_m, 'bf1'):>6.4f} | {_ag85(eval_s25_m):>8.1f}% | {_avg(eval_s25_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_s25):>6.1f} ms")
+if "run_shape_first_step3_batch" in globals() and "_sec26_match_same_egg" in globals():
+    _eval_rgbs = [cv2.cvtColor(cv2.imread(_it_e["image_path"]), cv2.COLOR_BGR2RGB) for _it_e in eval_items]
+    _t0_sh = time.perf_counter()
+    _eval_sh_outs = run_shape_first_step3_batch(_eval_rgbs)
+    _eval_sh_ms = ((time.perf_counter() - _t0_sh) * 1000.0) / max(1, len(eval_items))
+    eval_sh3_m, eval_hyb_m = [], []
+    for _it_e, _rgb_e, _sh_o in zip(eval_items, _eval_rgbs, _eval_sh_outs):
+        _raw_ge = cv2.imread(_it_e["gt_mask_path"], cv2.IMREAD_GRAYSCALE)
+        _raw_b = (_raw_ge > 127).astype(np.uint8)
+        _pol_e = verify_polarity_multi_evidence(_raw_b, _rgb_e) if "verify_polarity_multi_evidence" in globals() else {}
+        _inv_e = bool(_pol_e.get("is_inverted", _pol_e.get("inverted", False))) if isinstance(_pol_e, dict) else (float(_raw_b.mean()) > 0.70)
+        _gt_e = (1 - _raw_b) if _inv_e else _raw_b
+        _m_sh = _sec26_match_same_egg(_sh_o["final_mask"], _sh_o["tpl_mask"], _gt_e, min_gt_px=250)["metrics"]
+        _m_sh["area_ratio"] = float(np.sum(_sh_o["final_mask"] > 0)) / max(1, int(np.sum(_gt_e > 0)))
+        eval_sh3_m.append(_m_sh)
+        _out25_e = run_existing_or_improved_with_same_grabcut(_rgb_e, improved=True) if "run_existing_or_improved_with_same_grabcut" in globals() else None
+        _shape_ok_e = (_sh_o["vscore"] >= 0.14) and (_sh_o["info"].get("support_frac", 0.0) >= 0.30)
+        if _out25_e is not None and (not _shape_ok_e) and bool(_out25_e.get("is_reliable", False)):
+            _hyb_mask, _hyb_sel = _out25_e["final_mask"], _out25_e["selected_mask"]
+        else:
+            _hyb_mask, _hyb_sel = _sh_o["final_mask"], _sh_o["tpl_mask"]
+        _m_hy = _sec26_match_same_egg(_hyb_mask, _hyb_sel, _gt_e, min_gt_px=250)["metrics"]
+        _m_hy["area_ratio"] = float(np.sum(_hyb_mask > 0)) / max(1, int(np.sum(_gt_e > 0)))
+        eval_hyb_m.append(_m_hy)
+    print(f"{'Sec 29: Shape Step 3 (Bounded GC)':<44} | {_avg(eval_sh3_m, 'iou'):>6.4f} | {_avg(eval_sh3_m, 'dice'):>6.4f} | {_avg(eval_sh3_m, 'precision'):>6.4f} | {_avg(eval_sh3_m, 'recall'):>6.4f} | {_avg(eval_sh3_m, 'bf1'):>6.4f} | {_ag85(eval_sh3_m):>8.1f}% | {_avg(eval_sh3_m, 'area_ratio'):>9.3f} | {_eval_sh_ms:>6.1f} ms")
+    print(f"{'Sec 29: Shape Step 3B (Hybrid + Sec 25)':<44} | {_avg(eval_hyb_m, 'iou'):>6.4f} | {_avg(eval_hyb_m, 'dice'):>6.4f} | {_avg(eval_hyb_m, 'precision'):>6.4f} | {_avg(eval_hyb_m, 'recall'):>6.4f} | {_avg(eval_hyb_m, 'bf1'):>6.4f} | {_ag85(eval_hyb_m):>8.1f}% | {_avg(eval_hyb_m, 'area_ratio'):>9.3f} | {_eval_sh_ms:>6.1f} ms")
 
 # Qualitative Visual Comparison vs. SAM 2 Across Classical Pipelines (Best, Median, Challenging Eval)
 sorted_eval = sorted(eval_records, key=lambda r: r["final_iou"], reverse=True)
@@ -6758,12 +7434,12 @@ plt.show()
 """))
 
     # =========================================================================
-    # SECTION 28 & 29: TASK 4 PREVIEW & SUMMARY
+    # SECTION 31 & 32: TASK 4 PREVIEW & SUMMARY
     # =========================================================================
     cells.append(md("""
-### 28. Task 4: Video Tracking Architecture Preview
+### 31. Task 4: Video Tracking Architecture Preview
 For Task 4, the assigned YouTube video (`https://www.youtube.com/watch?v=Y4JyV94y2_A`) showcases spinning raw and boiled eggs.
-SAM 2 natively includes `SAM2VideoPredictor` with temporal memory attention to propagate masks across spinning video frames.
+SAM 2 natively includes `SAM2VideoPredictor` with temporal memory attention to propagate masks across spinning video frames, while our Shape-First pose representation `(tilt, rot, stretch, L, x, y)` provides an explainable per-egg classical state prior.
 """))
     cells.append(code("""
 from sam2.sam2_video_predictor import SAM2VideoPredictor
@@ -6773,13 +7449,13 @@ print("Task 4 ready to track individual eggs across the spinning video sequence!
 """))
 
     cells.append(md("""
-### 29. Summary & Assignment Roadmap
+### 32. Summary & Assignment Roadmap
 1. **Task 1 Completed**: Ground truth binary masks generated across all 160 images with SAM 2 (`sam2.1_hiera_large.pt`) + comparative study with Grounded-SAM 2 & Live SAM 3.
 2. **Leakage-Free 80:20 Split**: Clustered near-duplicate and same-scene images via dihedral dHash + `8×8×8` RGB histograms into `141` independent groups (`128` Dev / `32` Eval).
-3. **Task 2 Completed (`HSV + LAB`, Boundary Refinement & Root-Cause Seed/Matching Fixes)**:
-   - Kept **HSV** and **CIE LAB** as the two core approaches (archiving Random Walker variants to `archive/random_walker_experiments.py`).
-   - Audited the 10 worst Dev failures (Section 20), evaluated **HSV $\\to$ CC $\\to$ Candidate Validation $\\to$ Foreground Seed Refinement $\\to$ GrabCut** (Section 21), tested **LAB + Grayscale + Canny $\\to$ Validation $\\to$ Seed Gen $\\to$ GrabCut** (Section 22), audited/fixed 4-label GrabCut seed placement (Sections 23–24), separated SAM 2 polarity verification, same-egg matching (`NO_MATCH`), and improved candidate selection across all 128 Dev images (Section 25), and ran the targeted 5-image Egg-vs-Background diagnosis & anti-background candidate selection + boundary-tightening fix (Section 26).
-4. **Task 3 Completed**: Quantitative & qualitative evaluation on the `32` held-out Eval images against SAM 2 Ground Truth.
+3. **Task 2 Completed (`HSV + LAB`, Root-Cause Fixes & Step-by-Step Shape-First Pipeline)**:
+   - Evaluated **HSV** and **CIE LAB** + GrabCut baselines (Sections 13–20), **HSV $\\to$ CC $\\to$ Validation $\\to$ Seed Refinement $\\to$ GrabCut** (Section 21), **LAB + Gray + Canny $\\to$ GrabCut** (Section 22), 4-label seed fixes & SAM 2 polarity/same-egg matching (Sections 23–25), and 5-image Egg-vs-Background targeted analysis (Section 26).
+   - Ported and improved the **Shape-First 3D Egg Pipeline** step by step: **Step 1** 1,911-template oriented-edge FFT baseline (Section 27), **Step 2** scale-stratified search + 6-cue verification re-ranking (Section 28), and **Step 3** shape-bounded GrabCut + Hybrid comparison across all 128 Dev images (Section 29).
+4. **Task 3 Completed**: Quantitative & qualitative evaluation across all classical & shape-first pipelines on the `32` held-out Eval images against SAM 2 Ground Truth (Section 30).
 5. **Task 4 Next**: Run multi-egg tracking on the spinning egg YouTube video.
 """))
 

@@ -2277,11 +2277,252 @@ plt.show()
 """))
 
     # =========================================================================
-    # SECTION 20: TASK 3 — HELD-OUT EVALUATION ON THE 32 EVAL IMAGES
+    # SECTION 20: FAILURE ANALYSIS OF THE 10 WORST IMAGES (128 DEV SPLIT)
     # =========================================================================
     cells.append(md("""
 ---
-## 20. Task 3: Evaluation & Qualitative Analysis on Held-Out Eval Split (32 Images)
+## 20. Failure Analysis: Diagnosing the 10 Worst-Performing Dev Images (No Algorithm Changes)
+
+Before modifying any segmentation parameters or looking at held-out Eval failures, we run a **controlled forensic audit on the 10 worst-performing images out of all 128 Dev images** (ranked by final `CLAHE -> HSV -> GrabCut` IoU vs. SAM 2 GT, while cross-checking **Raw HSV**, **LAB**, **HSV+LAB+GC**, and **HSV+Canny+GC**).
+
+For each of the 10 failure cases, we measure **exact image-level signals** to isolate *why* it failed:
+- **Stage Attribution**: `Raw HSV IoU` $\\to$ `CLAHE -> HSV IoU` (`ΔCLAHE`) $\\to$ `GrabCut IoU` (`ΔGC`) — pinpoints whether failure came from CLAHE contrast shift, HSV color/contour selection, or GrabCut boundary drift.
+- **Contour Selector vs. Color Recall**: Raw HSV pixel recall *inside* SAM 2 GT before contour filtering (`RawHSV_GT_Rec`) vs. post-selection `CLAHE->HSV IoU` — exposes when the Egg Shape Prior chose a **background decoy** or dropped a multi-egg/border egg.
+- **Seed Precision (`FG Seed Prec`)**: Fraction of GrabCut **Definite Foreground (`GC_FGD`)** seeds inside SAM 2 GT. Low precision proves GrabCut was initialized on background clutter.
+- **Error Geometry & Photometrics**:
+  - `FP/GT` (background bleed), `FN/GT` (missed egg body/rim), `Area/SAM2`
+  - **FP Color Match**: Mean Saturation `FP Mean S` & Lightness Gap `|L*_FP - L*_GT|` (low values confirm white/cream-on-white background bleed).
+  - **FN Shadow/Hue Drop**: Mean `V` & `S` of missed egg pixels vs. egg interior (`FN Mean V`, `FN Mean S`).
+  - **GT Edge Strength (`|∇L*|`)**: Mean Sobel gradient along the SAM 2 boundary (low values confirm near-invisible white-on-white borders).
+"""))
+
+    cells.append(code("""
+# ============================================================================
+# FORENSIC FAILURE ANALYSIS: 10 WORST-PERFORMING IMAGES ON THE 128 DEV SPLIT
+# (Algorithm kept 100% unchanged; pure diagnostic measurement & taxonomy)
+# ============================================================================
+worst10_recs = sorted(chg_dev_records, key=lambda r: r["clahe_hsv_gc_iou"])[:10]
+lab_lookup = {r["filename"]: r for r in lab_records} if "lab_records" in globals() else {}
+hc_lookup = {r["filename"]: r for r in hc_dev_records} if "hc_dev_records" in globals() else {}
+b_lookup = {r["filename"]: r for r in boundary_dev_records} if "boundary_dev_records" in globals() else {}
+
+def _raw_clahe_hsv_pixel_mask(clahe_rgb):
+    \"\"\"Exact dual-range HSV pixel threshold BEFORE Egg Shape contour selection (for diagnosis).\"\"\"
+    blurred = cv2.GaussianBlur(clahe_rgb, (5, 5), 0)
+    hsv = cv2.cvtColor(blurred, cv2.COLOR_RGB2HSV)
+    m_neu = cv2.inRange(hsv, np.array([0, 0, 115], dtype=np.uint8), np.array([179, 65, 255], dtype=np.uint8))
+    m_wl = cv2.inRange(hsv, np.array([0, 0, 100], dtype=np.uint8), np.array([26, 95, 255], dtype=np.uint8))
+    m_wh = cv2.inRange(hsv, np.array([165, 0, 100], dtype=np.uint8), np.array([179, 95, 255], dtype=np.uint8))
+    return cv2.bitwise_or(m_neu, cv2.bitwise_or(m_wl, m_wh))
+
+def _diagnose_dev_failure(fname, img_rgb, gt_mask, pred_mask, clahe_rgb, clahe_hsv_mask, gc_trimap):
+    gt_b = gt_mask > 0
+    pr_b = pred_mask > 0
+    gt_area = max(1, int(np.sum(gt_b)))
+    pr_area = int(np.sum(pr_b))
+
+    tp_b = pr_b & gt_b
+    fp_b = pr_b & (~gt_b)
+    fn_b = (~pr_b) & gt_b
+    fp_ratio = float(np.sum(fp_b)) / gt_area
+    fn_ratio = float(np.sum(fn_b)) / gt_area
+    area_ratio = float(pr_area) / gt_area
+
+    # Seed & Stage diagnostics
+    fg_seeds = (gc_trimap == cv2.GC_FGD)
+    fg_seed_cnt = int(np.sum(fg_seeds))
+    fg_seed_prec = float(np.sum(fg_seeds & gt_b)) / max(1, fg_seed_cnt)
+
+    raw_hsv_px = _raw_clahe_hsv_pixel_mask(clahe_rgb) > 0
+    raw_hsv_gt_recall = float(np.sum(raw_hsv_px & gt_b)) / gt_area
+    raw_hsv_bg_leak = float(np.sum(raw_hsv_px & (~gt_b))) / gt_area
+
+    # Connected components & border touch
+    num_gt_cc, _ = cv2.connectedComponents(gt_b.astype(np.uint8))
+    gt_components = max(1, num_gt_cc - 1)
+    h_i, w_i = gt_mask.shape
+    border = np.zeros_like(gt_b, dtype=bool)
+    border[:3, :] = True; border[-3:, :] = True; border[:, :3] = True; border[:, -3:] = True
+    pred_border_frac = float(np.sum(pr_b & border)) / max(1, pr_area)
+
+    # Photometrics in HSV & LAB
+    hsv_img = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2HSV)
+    lab_img = cv2.cvtColor(cv2.GaussianBlur(img_rgb, (5, 5), 0), cv2.COLOR_RGB2LAB).astype(np.float32)
+    L_chan = lab_img[..., 0]
+    gx = cv2.Sobel(L_chan, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(L_chan, cv2.CV_32F, 0, 1, ksize=3)
+    grad_mag = np.sqrt(gx ** 2 + gy ** 2)
+    gt_edge = _extract_boundary(gt_mask)
+    gt_edge_grad = float(np.mean(grad_mag[gt_edge])) if np.any(gt_edge) else 0.0
+
+    gt_mean_L = float(np.mean(L_chan[gt_b]))
+    gt_mean_V = float(np.mean(hsv_img[..., 2][gt_b]))
+    gt_mean_S = float(np.mean(hsv_img[..., 1][gt_b]))
+    fp_mean_L = float(np.mean(L_chan[fp_b])) if np.any(fp_b) else gt_mean_L
+    fp_mean_S = float(np.mean(hsv_img[..., 1][fp_b])) if np.any(fp_b) else 0.0
+    fn_mean_V = float(np.mean(hsv_img[..., 2][fn_b])) if np.any(fn_b) else gt_mean_V
+    fn_mean_S = float(np.mean(hsv_img[..., 1][fn_b])) if np.any(fn_b) else gt_mean_S
+    delta_L_fp_gt = abs(fp_mean_L - gt_mean_L)
+
+    m_i0 = compute_seg_metrics(clahe_hsv_mask, gt_mask)
+    m_i = compute_seg_metrics(pred_mask, gt_mask)
+    raw_hsv_iou = float(hsv_by_name[fname]["trial_b_iou"])
+    clahe_hsv_iou = float(m_i0["iou"])
+    final_iou = float(m_i["iou"])
+    delta_clahe = clahe_hsv_iou - raw_hsv_iou
+    delta_gc = final_iou - clahe_hsv_iou
+
+    # Root-cause attribution from observed telemetry
+    causes = []
+    if fg_seed_prec < 0.50 or (raw_hsv_gt_recall >= 0.45 and clahe_hsv_iou < 0.25):
+        primary_cause = "Decoy Contour / Seed Hijack"
+        why = (
+            f"FG seed precision collapsed to {fg_seed_prec*100:.0f}% (raw HSV saw {raw_hsv_gt_recall*100:.0f}% of GT egg "
+            f"with {raw_hsv_bg_leak:.2f}x BG leak), causing Egg Shape Prior / GrabCut to lock onto a background decoy "
+            f"(FP={fp_ratio*100:.0f}%, FN={fn_ratio*100:.0f}%)."
+        )
+    elif delta_gc <= -0.10:
+        primary_cause = "GrabCut Spill / Collapse"
+        why = (
+            f"CLAHE->HSV already reached IoU={clahe_hsv_iou:.3f}, but GrabCut degraded it by {delta_gc:+.3f} "
+            f"(Final IoU={final_iou:.3f}, GT edge |∇L*|={gt_edge_grad:.1f}, FP={fp_ratio*100:.0f}%, FN={fn_ratio*100:.0f}%)."
+        )
+    elif fp_ratio >= 0.55 and area_ratio >= 1.30:
+        primary_cause = "Similar-BG Over-Seg (FP Bleed)"
+        why = (
+            f"Severe background bleed (FP={fp_ratio*100:.0f}% of GT, Area={area_ratio:.2f}x SAM2): "
+            f"background FP shares egg lightness (|ΔL*|={delta_L_fp_gt:.1f}, FP mean S={fp_mean_S:.0f}) "
+            f"across weak edge |∇L*|={gt_edge_grad:.1f}."
+        )
+    elif fn_ratio >= 0.45 and area_ratio <= 0.75:
+        primary_cause = "Shadow / Chromatic Shell (FN)"
+        why = (
+            f"Severe under-segmentation (FN={fn_ratio*100:.0f}% missed, Area={area_ratio:.2f}x SAM2): "
+            f"missed egg pixels have mean V={fn_mean_V:.0f}, S={fn_mean_S:.0f} (vs GT V={gt_mean_V:.0f}, S={gt_mean_S:.0f}), "
+            f"falling outside white/cream HSV thresholds."
+        )
+    else:
+        primary_cause = "Mixed Edge Drift / Clutter"
+        why = (
+            f"Both FP bleed ({fp_ratio*100:.0f}%) and FN drop ({fn_ratio*100:.0f}%) occur simultaneously "
+            f"(GT components={gt_components}, edge |∇L*|={gt_edge_grad:.1f}, FG seed prec={fg_seed_prec*100:.0f}%)."
+        )
+
+    if delta_clahe <= -0.10:
+        why += f" Note: CLAHE shifted raw HSV down by {delta_clahe:+.3f}."
+    if gt_components > 1:
+        why += f" Multi-region GT ({gt_components} components) vs single-contour prior."
+
+    lab_iou = float(lab_lookup[fname]["trial_d_iou"]) if fname in lab_lookup else float("nan")
+    hc_iou = float(hc_lookup[fname]["hsv_canny_gc_iou"]) if fname in hc_lookup else float("nan")
+    hlg_iou = float(b_lookup[fname]["final_iou"]) if fname in b_lookup else float("nan")
+
+    return {
+        "rank": 0,
+        "filename": fname,
+        "raw_hsv_iou": round(raw_hsv_iou, 4),
+        "clahe_hsv_iou": round(clahe_hsv_iou, 4),
+        "final_iou": round(final_iou, 4),
+        "final_dice": round(float(m_i["dice"]), 4),
+        "final_bf1": round(compute_boundary_f1(pred_mask, gt_mask, tol=3), 4),
+        "lab_iou": round(lab_iou, 4),
+        "hsv_lab_gc_iou": round(hlg_iou, 4),
+        "hsv_canny_gc_iou": round(hc_iou, 4),
+        "delta_clahe": round(delta_clahe, 4),
+        "delta_gc": round(delta_gc, 4),
+        "fg_seed_prec": round(fg_seed_prec, 4),
+        "raw_hsv_gt_recall": round(raw_hsv_gt_recall, 4),
+        "fp_ratio": round(fp_ratio, 4),
+        "fn_ratio": round(fn_ratio, 4),
+        "area_ratio": round(area_ratio, 4),
+        "gt_components": gt_components,
+        "gt_edge_grad": round(gt_edge_grad, 2),
+        "fp_mean_S": round(fp_mean_S, 1),
+        "delta_L_fp_gt": round(delta_L_fp_gt, 1),
+        "fn_mean_V": round(fn_mean_V, 1),
+        "fn_mean_S": round(fn_mean_S, 1),
+        "pred_border_frac": round(pred_border_frac, 4),
+        "primary_cause": primary_cause,
+        "explanation": why,
+    }
+
+failure_diagnostics = []
+for idx, rec in enumerate(worst10_recs, start=1):
+    fname = rec["filename"]
+    img_rgb = cv2.cvtColor(cv2.imread(summary_map[fname]["image_path"]), cv2.COLOR_BGR2RGB)
+    gt_mask = cv2.imread(summary_map[fname]["mask_path"], cv2.IMREAD_GRAYSCALE)
+    pred_i, clahe_rgb, clahe_hsv_m, gc_tri = segment_egg_clahe_hsv_grabcut(img_rgb)
+
+    diag = _diagnose_dev_failure(fname, img_rgb, gt_mask, pred_i, clahe_rgb, clahe_hsv_m, gc_tri)
+    diag["rank"] = idx
+    failure_diagnostics.append(diag)
+
+fail_csv = os.path.join(CLAHE_HSV_GC_DIR, "dev_10_worst_failure_analysis.csv")
+with open(fail_csv, "w", newline="") as f:
+    writer = csv.DictWriter(f, fieldnames=list(failure_diagnostics[0].keys()))
+    writer.writeheader()
+    writer.writerows(failure_diagnostics)
+
+print("\\n--- FAILURE ANALYSIS: 10 WORST-PERFORMING DEV IMAGES (OUT OF 128 DEV IMAGES) ---")
+print(f"{'#':<2} | {'Image':<22} | {'HSV':>5} | {'C+HSV':>5} | {'Final':>5} | {'LAB':>5} | {'Canny':>5} | {'SeedP':>5} | {'FP%':>5} | {'FN%':>5} | {'|∇L*|':>5} | {'Primary Root Cause'}")
+print("-" * 124)
+for d in failure_diagnostics:
+    short_f = d["filename"].split("_jpg")[0][:22]
+    print(f"{d['rank']:<2} | {short_f:<22} | {d['raw_hsv_iou']:>5.3f} | {d['clahe_hsv_iou']:>5.3f} | {d['final_iou']:>5.3f} | {d['lab_iou']:>5.3f} | {d['hsv_canny_gc_iou']:>5.3f} | {d['fg_seed_prec']*100:>4.0f}% | {d['fp_ratio']*100:>4.0f}% | {d['fn_ratio']*100:>4.0f}% | {d['gt_edge_grad']:>5.1f} | {d['primary_cause']}")
+
+from collections import Counter
+cause_counts = Counter([d["primary_cause"] for d in failure_diagnostics])
+print("\\nRoot-Cause Breakdown Across the 10 Worst Dev Images:")
+for c_name, cnt in cause_counts.most_common():
+    print(f"  - {c_name}: {cnt}/10 images")
+
+print("\\nPer-Image Diagnostic Findings:")
+for d in failure_diagnostics:
+    best_alt = max([("Raw HSV", d["raw_hsv_iou"]), ("LAB", d["lab_iou"]), ("HSV+LAB+GC", d["hsv_lab_gc_iou"]), ("HSV+Canny+GC", d["hsv_canny_gc_iou"])], key=lambda x: x[1])
+    print(f"[#{d['rank']:02d}] {d['filename']} (Final IoU={d['final_iou']:.3f}, Dice={d['final_dice']:.3f}) -> {d['primary_cause']}")
+    print(f"      Why: {d['explanation']}")
+    print(f"      Cross-check: Best alternative baseline on this image was {best_alt[0]} (IoU={best_alt[1]:.3f}).")
+"""))
+
+    cells.append(code("""
+# Visualize ALL 10 Worst-Performing Dev Images (Split into Ranks #1-#5 and #6-#10 for legibility)
+def _plot_worst_batch(diag_batch, title_str):
+    fig, axes = plt.subplots(len(diag_batch), 6, figsize=(24, 4.1 * len(diag_batch)))
+    if len(diag_batch) == 1:
+        axes = axes[np.newaxis, :]
+    for r_idx, d in enumerate(diag_batch):
+        fname = d["filename"]
+        img_rgb = cv2.cvtColor(cv2.imread(summary_map[fname]["image_path"]), cv2.COLOR_BGR2RGB)
+        gt_mask = cv2.imread(summary_map[fname]["mask_path"], cv2.IMREAD_GRAYSCALE)
+        pred_i, _, clahe_hsv_m, gc_tri = segment_egg_clahe_hsv_grabcut(img_rgb)
+
+        sam_ov = create_egg_overlay(img_rgb, gt_mask, color=(0, 200, 255))
+        pred_ov = create_egg_overlay(img_rgb, pred_i, color=(255, 0, 0))
+        trimap_rgb = _colorize_gc_trimap(gc_tri)
+        err_vis = _draw_sam_vs_pred_contours(img_rgb, pred_i, gt_mask)
+        short_f = fname.split("_jpg")[0]
+
+        axes[r_idx, 0].imshow(img_rgb); axes[r_idx, 0].set_title(f"#{d['rank']} WORST: {short_f}\\n{d['primary_cause']}", fontsize=8.8, color="darkred", fontweight="bold"); axes[r_idx, 0].axis("off")
+        axes[r_idx, 1].imshow(sam_ov); axes[r_idx, 1].set_title(f"SAM 2 GT Ref (Cyan)\\nComp={d['gt_components']} | Edge |∇L*|={d['gt_edge_grad']:.1f}", fontsize=8.8, color="darkcyan", fontweight="bold"); axes[r_idx, 1].axis("off")
+        axes[r_idx, 2].imshow(clahe_hsv_m, cmap="gray"); axes[r_idx, 2].set_title(f"CLAHE -> HSV Mask\\nIoU={d['clahe_hsv_iou']:.3f} (Raw={d['raw_hsv_iou']:.3f})", fontsize=8.8, color="navy", fontweight="bold"); axes[r_idx, 2].axis("off")
+        axes[r_idx, 3].imshow(trimap_rgb); axes[r_idx, 3].set_title(f"GrabCut Trimap\\nFG Seed Prec={d['fg_seed_prec']*100:.0f}%", fontsize=8.8, color="darkgreen", fontweight="bold"); axes[r_idx, 3].axis("off")
+        axes[r_idx, 4].imshow(pred_ov); axes[r_idx, 4].set_title(f"Final Pred Overlay\\nIoU={d['final_iou']:.3f} (ΔGC={d['delta_gc']:+.3f})", fontsize=8.8, color="purple", fontweight="bold"); axes[r_idx, 4].axis("off")
+        axes[r_idx, 5].imshow(err_vis); axes[r_idx, 5].set_title(f"Error Map (TP=G FP=R FN=B)\\nFP={d['fp_ratio']*100:.0f}% | FN={d['fn_ratio']*100:.0f}%", fontsize=8.8, fontweight="bold"); axes[r_idx, 5].axis("off")
+
+    plt.suptitle(title_str, fontsize=14, fontweight="bold")
+    plt.tight_layout()
+    plt.show()
+
+_plot_worst_batch(failure_diagnostics[:5], "Section 20A: 10 Worst Dev Failures — Ranks #1 to #5 (Out of 128 Dev Images)")
+_plot_worst_batch(failure_diagnostics[5:10], "Section 20B: 10 Worst Dev Failures — Ranks #6 to #10 (Out of 128 Dev Images)")
+"""))
+
+    # =========================================================================
+    # SECTION 21: TASK 3 — HELD-OUT EVALUATION ON THE 32 EVAL IMAGES
+    # =========================================================================
+    cells.append(md("""
+---
+## 21. Task 3: Evaluation & Qualitative Analysis on Held-Out Eval Split (32 Images)
 
 Now we run our **HSV (Trial B)**, **LAB (Trial D)**, **`HSV + LAB + GrabCut` (Trial G)**, **`HSV + Canny + GrabCut` (Trial H)**, and **`CLAHE -> HSV -> GrabCut` (Trial I)** once on the **32 strictly held-out Evaluation (`eval`) images**, treating Task 1 **SAM 2** masks as Ground Truth.
 
@@ -2439,10 +2680,10 @@ plt.show()
 """))
 
     # =========================================================================
-    # SECTION 21 & 22: TASK 4 PREVIEW & SUMMARY
+    # SECTION 22 & 23: TASK 4 PREVIEW & SUMMARY
     # =========================================================================
     cells.append(md("""
-### 21. Task 4: Video Tracking Architecture Preview
+### 22. Task 4: Video Tracking Architecture Preview
 For Task 4, the assigned YouTube video (`https://www.youtube.com/watch?v=Y4JyV94y2_A`) showcases spinning raw and boiled eggs.
 SAM 2 natively includes `SAM2VideoPredictor` with temporal memory attention to propagate masks across spinning video frames.
 """))
@@ -2454,13 +2695,13 @@ print("Task 4 ready to track individual eggs across the spinning video sequence!
 """))
 
     cells.append(md("""
-### 22. Summary & Assignment Roadmap
+### 23. Summary & Assignment Roadmap
 1. **Task 1 Completed**: Ground truth binary masks generated across all 160 images with SAM 2 (`sam2.1_hiera_large.pt`) + comparative study with Grounded-SAM 2 & Live SAM 3.
 2. **Leakage-Free 80:20 Split**: Clustered near-duplicate and same-scene images via dihedral dHash + `8×8×8` RGB histograms into `141` independent groups (`128` Dev / `32` Eval).
 3. **Task 2 Completed (`HSV + LAB` & Edge-Guided Boundary Refinement)**:
    - Kept **HSV** and **CIE LAB** as the two core approaches (archiving Random Walker variants to `archive/random_walker_experiments.py`).
    - Diagnosed boundary failure modes (`FP` bleed vs. `FN` shaded rims) using Boundary F1 (3px) and Sobel lightness gradients.
-   - Evaluated **HSV + LAB + GrabCut** (`Trial G`), **HSV + Canny + GrabCut** (`Trial H`), and **CLAHE $\\to$ HSV $\\to$ GrabCut** (`Trial I`).
+   - Evaluated **HSV + LAB + GrabCut** (`Trial G`), **HSV + Canny + GrabCut** (`Trial H`), and **CLAHE $\\to$ HSV $\\to$ GrabCut** (`Trial I`), followed by a forensic **10-Worst Dev Image Failure Analysis** (Section 20) without altering the algorithm.
 4. **Task 3 Completed**: Quantitative & qualitative evaluation on the `32` held-out Eval images against SAM 2 Ground Truth.
 5. **Task 4 Next**: Run multi-egg tracking on the spinning egg YouTube video.
 """))

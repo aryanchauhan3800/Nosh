@@ -1995,9 +1995,286 @@ for r in sorted_lab_rw[-5:]:
     print(f"  {r['filename'][:35]:35s} | LAB+RW IoU={r['lab_rw_iou']:.4f} (Dice={r['lab_rw_dice']:.4f}) | LAB={r['lab_base_iou']:.4f} | RW={r['rw_base_iou']:.4f}")
 """))
 
-    # Cell 17: Task 4 Video Tracking Architecture (Preview)
+    # =========================================================================
+    # SECTION 17: LAB + EGG SHAPE-GUIDED SEEDS + RANDOM WALKER
+    # =========================================================================
     cells.append(md("""
-### 17. Task 4: Video Tracking Architecture Preview
+---
+## 17. Controlled Experiment 2: LAB + Egg Shape-Guided Seeds + Random Walker
+
+> **Hypothesis:** In Section 16 (`LAB + Random Walker`), any bright neutral background region (white cloths, fridge trays, white tables) passing `L >= 115, dC <= 14` also received Foreground (`1`) seeds. By applying **Egg Shape Priors strictly during seed selection** (picking only the highest-scoring ovoid LAB component for `FG = 1` and relegating rejected regions to `BG = 2`), Random Walker will eliminate background-blob false positives while keeping its edge-snapping diffusion intact.
+
+### Pipeline (Shape Constraints Applied ONLY to Seeds, Never to Final Mask)
+1. **Steps 1–3**: Load original image, convert BGR $\\to$ CIE LAB, generate raw LAB mask (`L >= 115.0, dC <= 14.0`).
+2. **Step 4 — Shape-Guided Seed Selection**:
+   - Light `3×3` opening on the `160×160` seed-candidate map to break 1–2px touch bridges.
+   - Score each connected contour using classical ovoid priors: **Area Fraction** ($0.015\\text{–}0.92$), **Solidity** ($\\text{Area}/\\text{HullArea}$), **Circularity** ($4\\pi \\cdot \\text{Area}/P^2$), **Ellipse Aspect Ratio**, and **Centrality**.
+   - **Foreground (`label = 1`)**: `7×7` eroded / distance-transform core **strictly inside the top-scoring egg contour** (`best_egg_cnt`).
+   - **Background (`label = 2`)**: Pixels strictly outside the `13×13` dilated `best_egg_cnt` (which automatically marks rejected white napkins/trays outside the egg boundary as Background!).
+   - **Unknown (`label = 0`)**: Transition boundary ring around `best_egg_cnt`.
+3. **Steps 5–6**: Run `random_walker(small_gray, markers, beta=130, mode="bf")` (identical image & solver to Trial E & Section 16), convert `labels == 1` $\\to$ `255` with **zero final post-RW morphology or shape constraints**.
+"""))
+
+    cells.append(code("""
+# ============================================================================
+# CONTROLLED EXPERIMENT 2: LAB + EGG SHAPE-GUIDED SEEDS + RANDOM WALKER
+# ============================================================================
+def _score_egg_seed_contour(cnt, rw_size):
+    \"\"\"Score a candidate LAB contour using classical ovoid shape priors (for seed selection only).\"\"\"
+    total_px = float(rw_size * rw_size)
+    area = cv2.contourArea(cnt)
+    area_frac = area / total_px
+    if area_frac < 0.015 or area_frac > 0.92:
+        return 0.0
+
+    perim = cv2.arcLength(cnt, True)
+    if perim == 0 or area < 25:
+        return 0.0
+
+    circularity = min(1.0, (4.0 * np.pi * (area / (perim ** 2))) / 0.75)
+    hull = cv2.convexHull(cnt)
+    hull_area = cv2.contourArea(hull)
+    solidity = float(area) / hull_area if hull_area > 0 else 0.0
+
+    if len(cnt) >= 5:
+        (_, _), (ax_a, ax_b), _ = cv2.fitEllipse(cnt)
+        mn, mx = min(ax_a, ax_b), max(ax_a, ax_b)
+        ar = (mx / mn) if mn > 0 else 99.0
+    else:
+        _, (w_b, h_b), _ = cv2.minAreaRect(cnt)
+        mn, mx = min(w_b, h_b), max(w_b, h_b)
+        ar = (mx / mn) if mn > 0 else 99.0
+
+    if ar < 0.8 or ar > 2.8:
+        return 0.0
+
+    M = cv2.moments(cnt)
+    if M["m00"] > 0:
+        cx, cy = M["m10"] / M["m00"], M["m01"] / M["m00"]
+    else:
+        cx, cy = rw_size / 2.0, rw_size / 2.0
+    c_dist = np.sqrt(((cx - rw_size / 2.0) ** 2 + (cy - rw_size / 2.0) ** 2)) / np.sqrt(2.0 * ((rw_size / 2.0) ** 2))
+    centrality = max(0.1, 1.0 - 0.5 * c_dist)
+
+    return float((solidity ** 2.0) * circularity * (1.0 / (1.0 + abs(ar - 1.35))) * centrality * min(1.0, area_frac / 0.10))
+
+
+def segment_egg_lab_shape_seeds_rw(image_bgr, rw_size=160, beta=130):
+    \"\"\"
+    LAB + Egg Shape-Guided Seeds + Random Walker:
+    - Same LAB threshold (L >= 115, dC <= 14) and same grayscale RW solver (beta=130, mode='bf').
+    - Applies Egg Shape Priors ONLY to select which LAB blob gets FG=1 seeds vs BG=2 seeds.
+    - NO post-RW morphological cleanup or shape constraints on the final mask.
+    \"\"\"
+    h_orig, w_orig = image_bgr.shape[:2]
+    image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+    blurred_bgr = cv2.GaussianBlur(image_bgr, (5, 5), 0)
+    lab = cv2.cvtColor(blurred_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    L, a, b = lab[..., 0], lab[..., 1], lab[..., 2]
+    dC = np.sqrt((a - 128.0) ** 2 + (b - 128.0) ** 2)
+
+    lab_mask_full = np.where((L >= 115.0) & (dC <= 14.0), 255, 0).astype(np.uint8)
+    lab_small = cv2.resize(lab_mask_full, (rw_size, rw_size), interpolation=cv2.INTER_NEAREST)
+
+    # Light 3x3 opening ONLY on seed-candidate map to separate touching white objects before scoring
+    seed_cand = cv2.morphologyEx(lab_small, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    contours, _ = cv2.findContours(seed_cand, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    best_cnt = None
+    best_score = 0.0
+    for cnt in contours:
+        sc = _score_egg_seed_contour(cnt, rw_size)
+        if sc > best_score:
+            best_score = sc
+            best_cnt = cnt
+
+    if best_cnt is None and contours:
+        best_cnt = max(contours, key=cv2.contourArea)
+
+    selected_egg_region = np.zeros((rw_size, rw_size), dtype=np.uint8)
+    if best_cnt is not None and cv2.contourArea(best_cnt) > 25:
+        cv2.drawContours(selected_egg_region, [best_cnt], -1, 255, thickness=-1)
+
+    # Foreground (1): Eroded / distance-transform interior strictly inside selected_egg_region
+    k_erode = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    k_dilate = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+
+    fg_seeds = cv2.erode(selected_egg_region, k_erode) > 0
+    if not np.any(fg_seeds):
+        if np.any(selected_egg_region > 0):
+            dist = cv2.distanceTransform((selected_egg_region > 0).astype(np.uint8), cv2.DIST_L2, 5)
+            fg_seeds = dist >= (0.45 * float(dist.max()))
+        else:
+            fg_seeds[rw_size // 2, rw_size // 2] = True
+
+    # Background (2): Strictly outside dilated selected_egg_region (rejects non-egg white blobs!)
+    dilated_egg = cv2.dilate(selected_egg_region, k_dilate) > 0
+    bg_seeds = (~dilated_egg) & (~fg_seeds)
+    if not np.any(bg_seeds):
+        L_small = cv2.resize(L, (rw_size, rw_size), interpolation=cv2.INTER_AREA)
+        border_mask = np.zeros((rw_size, rw_size), dtype=bool)
+        border_mask[0, :] = border_mask[-1, :] = border_mask[:, 0] = border_mask[:, -1] = True
+        border_candidates = border_mask & (~fg_seeds)
+        if np.any(border_candidates):
+            min_idx = np.argmin(np.where(border_candidates, L_small, 1e9))
+            bg_seeds.flat[min_idx] = True
+        else:
+            bg_seeds[0, 0] = True
+            fg_seeds[0, 0] = False
+
+    assert not np.any(fg_seeds & bg_seeds), "Foreground and Background seeds must not overlap!"
+
+    markers = np.zeros((rw_size, rw_size), dtype=np.int32)
+    markers[fg_seeds] = 1
+    markers[bg_seeds] = 2
+
+    # Same 160x160 normalized grayscale diffusion field & solver as Trial E and Section 16
+    gray = cv2.cvtColor(cv2.GaussianBlur(image_rgb, (5, 5), 0), cv2.COLOR_RGB2GRAY)
+    small_gray = cv2.resize(gray, (rw_size, rw_size), interpolation=cv2.INTER_AREA).astype(np.float64) / 255.0
+    labels = random_walker(small_gray, markers, beta=beta, mode="bf")
+
+    # Binary mask from Random Walker (255=FG label 1, 0=BG label 2) — NO post-RW morphology/shape!
+    pred_small = (labels == 1).astype(np.uint8) * 255
+    final_mask = cv2.resize(pred_small, (w_orig, h_orig), interpolation=cv2.INTER_NEAREST)
+    return final_mask, lab_mask_full, selected_egg_region, markers, image_rgb
+
+print("LAB + Egg Shape-Guided Seeds + Random Walker pipeline ready!")
+"""))
+
+    cells.append(code("""
+# ============================================================================
+# EVALUATE LAB + EGG SHAPE-GUIDED SEEDS + RANDOM WALKER (128 DEV IMAGES)
+# ============================================================================
+LAB_SHAPE_RW_DIR = "lab_shape_rw_results"
+LAB_SHAPE_RW_MASKS_DIR = os.path.join(LAB_SHAPE_RW_DIR, "masks")
+LAB_SHAPE_RW_OVERLAYS_DIR = os.path.join(LAB_SHAPE_RW_DIR, "overlays")
+os.makedirs(LAB_SHAPE_RW_MASKS_DIR, exist_ok=True)
+os.makedirs(LAB_SHAPE_RW_OVERLAYS_DIR, exist_ok=True)
+
+lab_shape_rw_metrics = []
+lab_shape_rw_records = []
+lab_rw_by_name = {r["filename"]: r for r in lab_rw_records}
+
+for item in tqdm(dev_items, desc="LAB + Shape Seeds + RW (128 Dev Images)"):
+    fname = item["filename"]
+    img_bgr = cv2.imread(item["image_path"])
+    gt_mask = cv2.imread(item["gt_mask_path"], cv2.IMREAD_GRAYSCALE)
+
+    pred_mask, lab_raw, sel_egg, markers, img_rgb = segment_egg_lab_shape_seeds_rw(img_bgr, rw_size=160, beta=130)
+    m = compute_seg_metrics(pred_mask, gt_mask)
+    lab_shape_rw_metrics.append(m)
+
+    m_lab = lab_c_by_name[fname]
+    m_rw  = rw_e_by_name[fname]
+    prev_lrw = lab_rw_by_name[fname]
+
+    stem = os.path.splitext(fname)[0]
+    mask_out_path = os.path.join(LAB_SHAPE_RW_MASKS_DIR, f"{stem}_lab_shape_rw_mask.png")
+    overlay_out_path = os.path.join(LAB_SHAPE_RW_OVERLAYS_DIR, f"{stem}_lab_shape_rw_overlay.jpg")
+    cv2.imwrite(mask_out_path, pred_mask)
+    overlay_rgb = create_egg_overlay(img_rgb, pred_mask, color=(255, 0, 0))
+    cv2.imwrite(overlay_out_path, cv2.cvtColor(overlay_rgb, cv2.COLOR_RGB2BGR))
+
+    lab_shape_rw_records.append({
+        "filename": fname,
+        "scene_group_id": item["scene_group_id"],
+        "shape_rw_iou": round(m["iou"], 4),
+        "shape_rw_dice": round(m["dice"], 4),
+        "lab_rw_iou": prev_lrw["lab_rw_iou"],
+        "lab_rw_dice": prev_lrw["lab_rw_dice"],
+        "lab_base_iou": round(m_lab["iou"], 4),
+        "lab_base_dice": round(m_lab["dice"], 4),
+        "rw_base_iou": round(m_rw["iou"], 4),
+        "rw_base_dice": round(m_rw["dice"], 4),
+        "mask_path": mask_out_path,
+        "overlay_path": overlay_out_path,
+    })
+
+shape_rw_csv = os.path.join(LAB_SHAPE_RW_DIR, "lab_shape_rw_dev_metrics.csv")
+with open(shape_rw_csv, "w", newline="") as f:
+    writer = csv.DictWriter(f, fieldnames=list(lab_shape_rw_records[0].keys()))
+    writer.writeheader()
+    writer.writerows(lab_shape_rw_records)
+
+n_dev = len(lab_shape_rw_records)
+imp_vs_lab    = sum(1 for r in lab_shape_rw_records if r["shape_rw_iou"] > r["lab_base_iou"])
+imp_vs_rw     = sum(1 for r in lab_shape_rw_records if r["shape_rw_iou"] > r["rw_base_iou"])
+imp_vs_lab_rw = sum(1 for r in lab_shape_rw_records if r["shape_rw_iou"] > r["lab_rw_iou"])
+
+print("\\n--- CONTROLLED ABLATION: IMPACT OF SHAPE-GUIDED SEEDS (128 DEV IMAGES) ---")
+print(f"{'Method':<54} | {'Mean IoU':>8} | {'Mean Dice':>9}")
+print("-" * 78)
+print(f"{'1. HSV Thresholding Baseline (Trial A)':<54} | {_avg(trial_a_metrics, 'iou'):>8.4f} | {_avg(trial_a_metrics, 'dice'):>9.4f}")
+print(f"{'2. CIE LAB Thresholding Baseline (Trial C)':<54} | {_avg(trial_c_metrics, 'iou'):>8.4f} | {_avg(trial_c_metrics, 'dice'):>9.4f}")
+print(f"{'3. Standalone Random Walker Baseline (Trial E)':<54} | {_avg(trial_e_metrics, 'iou'):>8.4f} | {_avg(trial_e_metrics, 'dice'):>9.4f}")
+print(f"{'4. LAB + Random Walker (Raw LAB Seeds, Sec 16)':<54} | {_avg(lab_rw_metrics, 'iou'):>8.4f} | {_avg(lab_rw_metrics, 'dice'):>9.4f}")
+print(f"{'5. LAB + Egg Shape-Guided Seeds + RW (Sec 17)':<54} | {_avg(lab_shape_rw_metrics, 'iou'):>8.4f} | {_avg(lab_shape_rw_metrics, 'dice'):>9.4f}")
+print("-" * 78)
+print(f"Improved vs. Standalone LAB Baseline  : {imp_vs_lab}/{n_dev} ({imp_vs_lab/n_dev*100:.1f}%)")
+print(f"Improved vs. Standalone RW Baseline   : {imp_vs_rw}/{n_dev} ({imp_vs_rw/n_dev*100:.1f}%)")
+print(f"Improved vs. Plain LAB + RW (Sec 16)  : {imp_vs_lab_rw}/{n_dev} ({imp_vs_lab_rw/n_dev*100:.1f}%)")
+"""))
+
+    cells.append(md("""
+### 17.1 Visual Comparison: Shape-Guided Seeds & Final Outputs (Best, Median, Worst)
+Displays: `1. Original` $\\to$ `2. SAM 2 GT` $\\to$ `3. Raw LAB Mask` $\\to$ `4. Shape-Guided Seeds (Green=FG 1, Red=BG 2)` $\\to$ `5. Shape-Seeded RW Mask` $\\to$ `6. Final Red Overlay (IoU & Dice)`.
+"""))
+
+    cells.append(code("""
+sorted_shape_rw = sorted(lab_shape_rw_records, key=lambda r: r["shape_rw_iou"], reverse=True)
+picks_s = [sorted_shape_rw[0], sorted_shape_rw[len(sorted_shape_rw) // 2], sorted_shape_rw[-1]]
+tags_s = ["Best Example", "Median Example", "Worst / Failure Example"]
+
+fig, axes = plt.subplots(len(picks_s), 6, figsize=(24, 12))
+for row_idx, (rec, tag) in enumerate(zip(picks_s, tags_s)):
+    fname = rec["filename"]
+    img_bgr = cv2.imread(summary_map[fname]["image_path"])
+    gt_mask = cv2.imread(summary_map[fname]["mask_path"], cv2.IMREAD_GRAYSCALE)
+    pred_mask, lab_raw, sel_egg, markers, img_rgb = segment_egg_lab_shape_seeds_rw(img_bgr, rw_size=160, beta=130)
+    overlay_rgb = create_egg_overlay(img_rgb, pred_mask, color=(255, 0, 0))
+    short_f = fname.split("_jpg")[0]
+
+    markers_up = cv2.resize(markers.astype(np.uint8), (img_rgb.shape[1], img_rgb.shape[0]), interpolation=cv2.INTER_NEAREST)
+    seed_vis = img_rgb.copy()
+    seed_vis[markers_up == 1] = np.clip(seed_vis[markers_up == 1] * 0.3 + np.array([0, 230, 80]) * 0.7, 0, 255).astype(np.uint8)
+    seed_vis[markers_up == 2] = np.clip(seed_vis[markers_up == 2] * 0.4 + np.array([220, 40, 40]) * 0.6, 0, 255).astype(np.uint8)
+
+    axes[row_idx, 0].imshow(img_rgb)
+    axes[row_idx, 0].set_title(f"{tag}\\n1. Original: {short_f}", fontsize=9, fontweight="bold")
+    axes[row_idx, 0].axis("off")
+
+    axes[row_idx, 1].imshow(gt_mask, cmap="gray")
+    axes[row_idx, 1].set_title("2. SAM 2 Ground Truth", fontsize=9, fontweight="bold")
+    axes[row_idx, 1].axis("off")
+
+    axes[row_idx, 2].imshow(lab_raw, cmap="gray")
+    axes[row_idx, 2].set_title(f"3. Raw LAB Mask\\n(LAB IoU: {rec['lab_base_iou']:.3f})", fontsize=9, color="navy", fontweight="bold")
+    axes[row_idx, 2].axis("off")
+
+    axes[row_idx, 3].imshow(seed_vis)
+    axes[row_idx, 3].set_title("4. Shape-Guided Seeds\\n(Green=FG 1, Red=BG 2)", fontsize=9, color="darkgreen", fontweight="bold")
+    axes[row_idx, 3].axis("off")
+
+    axes[row_idx, 4].imshow(pred_mask, cmap="gray")
+    axes[row_idx, 4].set_title(f"5. Shape+RW Mask\\n(Plain LAB+RW: {rec['lab_rw_iou']:.3f})", fontsize=9, color="purple", fontweight="bold")
+    axes[row_idx, 4].axis("off")
+
+    axes[row_idx, 5].imshow(overlay_rgb)
+    axes[row_idx, 5].set_title(f"6. Final Overlay\\nIoU: {rec['shape_rw_iou']:.3f} | Dice: {rec['shape_rw_dice']:.3f}", fontsize=9, color="darkred", fontweight="bold")
+    axes[row_idx, 5].axis("off")
+
+plt.suptitle("Controlled Experiment 2: LAB + Egg Shape-Guided Seeds + Random Walker", fontsize=14, fontweight="bold")
+plt.tight_layout()
+plt.show()
+
+print("\\n--- WORST 5 FAILURE CASES (LAB + SHAPE-GUIDED SEEDS + RW) ---")
+for r in sorted_shape_rw[-5:]:
+    print(f"  {r['filename'][:35]:35s} | Shape+RW IoU={r['shape_rw_iou']:.4f} | Plain LAB+RW={r['lab_rw_iou']:.4f} | LAB={r['lab_base_iou']:.4f}")
+"""))
+
+    # Cell 18: Task 4 Video Tracking Architecture (Preview)
+    cells.append(md("""
+### 18. Task 4: Video Tracking Architecture Preview
 For Task 4, the assigned YouTube video (`https://www.youtube.com/watch?v=Y4JyV94y2_A`) showcases spinning raw and boiled eggs.
 SAM 2 natively includes `SAM2VideoPredictor` with temporal memory attention to propagate masks across spinning video frames.
 """))
@@ -2008,12 +2285,12 @@ print("SAM 2 Video Predictor class verified:", SAM2VideoPredictor)
 print("Task 4 ready to track individual eggs across the spinning video sequence!")
 """))
 
-    # Cell 18: Summary & Roadmap
+    # Cell 19: Summary & Roadmap
     cells.append(md("""
-### 18. Summary & Assignment Roadmap
+### 19. Summary & Assignment Roadmap
 1. **Task 1 Completed**: Ground truth binary masks generated across all 160 images with verified IoU > 0.95.
 2. **Experiment Log Completed**: Documented Trial 1 (Uncorrected Baseline) $\\to$ Trial 3 (Refined SAM 2) $\\to$ Grounded-SAM 2 & Live SAM 3.
-3. **Task 2 Classical Methods & Controlled Experiment**: Implemented **HSV** (Trials A/B), **CIE $L^*a^*b^*$** (Trials C/D), **Random Walker** (Trials E/F), and **Controlled LAB + Random Walker** (Section 16, zero post-RW morphology/shape constraints) strictly on the 128 Dev images.
+3. **Task 2 Controlled Classical Ablation**: Implemented **HSV** (A/B), **CIE $L^*a^*b^*$** (C/D), **Random Walker** (E/F), **LAB + Random Walker** (Sec 16), and **LAB + Egg Shape-Guided Seeds + Random Walker** (Sec 17) strictly on the 128 Dev images.
 4. **Task 3 Roadmap**: Quantitative evaluation (Dice/F1, IoU, Precision, Recall) on the held-out 32 Eval images + Qualitative failure mode analysis.
 5. **Task 4 Roadmap**: Run egg tracking on the YouTube video using SAM 2 Video Predictor.
 """))

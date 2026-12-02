@@ -2272,9 +2272,252 @@ for r in sorted_shape_rw[-5:]:
     print(f"  {r['filename'][:35]:35s} | Shape+RW IoU={r['shape_rw_iou']:.4f} | Plain LAB+RW={r['lab_rw_iou']:.4f} | LAB={r['lab_base_iou']:.4f}")
 """))
 
-    # Cell 18: Task 4 Video Tracking Architecture (Preview)
+    # =========================================================================
+    # SECTION 18: SHAPE-GUIDED SEEDS + 3-CHANNEL LAB-AWARE RANDOM WALKER
+    # =========================================================================
     cells.append(md("""
-### 18. Task 4: Video Tracking Architecture Preview
+---
+## 18. Controlled Experiment 3: Shape-Guided Seeds + 3-Channel LAB-Aware Random Walker
+
+> **Hypothesis:** Running Random Walker on 1-channel grayscale fails when an eggshell and an adjacent object (e.g., green leaves, warm skin, wooden surface) share similar brightness ($L^*$). Passing the **3-channel CIE LAB image `(L*, a*, b*)`** directly into `random_walker(..., channel_axis=-1)` incorporates perceptual colour distance ($\\Delta E^2 = \\Delta L^2 + \\Delta a^2 + \\Delta b^2$) into the graph edge weights:
+> $$w_{ij} = \\exp\\left(-\\beta \\left[(L_i - L_j)^2 + (a_i - a_j)^2 + (b_i - b_j)^2\\right]\\right)$$
+
+### Strictly Controlled Comparison Against Section 17
+- **Identical** CIE LAB thresholding (`L >= 115.0, dC <= 14.0`).
+- **Identical** Egg Shape-Guided Seeds (`FG = 1`, `BG = 2`, `Unknown = 0`).
+- **Identical** resolution (`160×160`), `beta=130`, `mode="bf"`, and **zero post-RW morphology or shape constraints**.
+- **Single Independent Variable Changed**: Diffusion input changes from **1-channel grayscale** (Sec 17) $\\to$ **3-channel normalized CIE LAB** (`channel_axis=-1`).
+"""))
+
+    cells.append(code("""
+# ============================================================================
+# CONTROLLED EXPERIMENT 3: SHAPE-GUIDED SEEDS + 3-CHANNEL LAB RANDOM WALKER
+# ============================================================================
+import inspect
+
+def segment_egg_shape_seeds_lab_aware_rw(image_bgr, rw_size=160, beta=130):
+    \"\"\"
+    Shape-Guided Seeds + 3-Channel LAB-Aware Random Walker:
+    - Generates exact same Shape-Guided Seeds (FG=1, BG=2, Unknown=0) as Section 17.
+    - Runs random_walker directly on the 3-channel normalized CIE LAB image (H, W, 3)
+      so edge weights penalize chromatic jumps (da, db) as well as lightness (dL).
+    - NO post-RW morphological cleanup or shape constraints on the final mask.
+    \"\"\"
+    h_orig, w_orig = image_bgr.shape[:2]
+    image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+    blurred_bgr = cv2.GaussianBlur(image_bgr, (5, 5), 0)
+    lab_u8 = cv2.cvtColor(blurred_bgr, cv2.COLOR_BGR2LAB)
+    lab = lab_u8.astype(np.float32)
+    L, a, b = lab[..., 0], lab[..., 1], lab[..., 2]
+    dC = np.sqrt((a - 128.0) ** 2 + (b - 128.0) ** 2)
+
+    # Identical raw LAB mask & shape-guided seeds as Section 17
+    lab_mask_full = np.where((L >= 115.0) & (dC <= 14.0), 255, 0).astype(np.uint8)
+    lab_small = cv2.resize(lab_mask_full, (rw_size, rw_size), interpolation=cv2.INTER_NEAREST)
+
+    seed_cand = cv2.morphologyEx(lab_small, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    contours, _ = cv2.findContours(seed_cand, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    best_cnt = None
+    best_score = 0.0
+    for cnt in contours:
+        sc = _score_egg_seed_contour(cnt, rw_size)
+        if sc > best_score:
+            best_score = sc
+            best_cnt = cnt
+
+    if best_cnt is None and contours:
+        best_cnt = max(contours, key=cv2.contourArea)
+
+    selected_egg_region = np.zeros((rw_size, rw_size), dtype=np.uint8)
+    if best_cnt is not None and cv2.contourArea(best_cnt) > 25:
+        cv2.drawContours(selected_egg_region, [best_cnt], -1, 255, thickness=-1)
+
+    k_erode = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    k_dilate = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+
+    fg_seeds = cv2.erode(selected_egg_region, k_erode) > 0
+    if not np.any(fg_seeds):
+        if np.any(selected_egg_region > 0):
+            dist = cv2.distanceTransform((selected_egg_region > 0).astype(np.uint8), cv2.DIST_L2, 5)
+            fg_seeds = dist >= (0.45 * float(dist.max()))
+        else:
+            fg_seeds[rw_size // 2, rw_size // 2] = True
+
+    dilated_egg = cv2.dilate(selected_egg_region, k_dilate) > 0
+    bg_seeds = (~dilated_egg) & (~fg_seeds)
+    if not np.any(bg_seeds):
+        L_small = cv2.resize(L, (rw_size, rw_size), interpolation=cv2.INTER_AREA)
+        border_mask = np.zeros((rw_size, rw_size), dtype=bool)
+        border_mask[0, :] = border_mask[-1, :] = border_mask[:, 0] = border_mask[:, -1] = True
+        border_candidates = border_mask & (~fg_seeds)
+        if np.any(border_candidates):
+            min_idx = np.argmin(np.where(border_candidates, L_small, 1e9))
+            bg_seeds.flat[min_idx] = True
+        else:
+            bg_seeds[0, 0] = True
+            fg_seeds[0, 0] = False
+
+    assert not np.any(fg_seeds & bg_seeds), "Foreground and Background seeds must not overlap!"
+
+    markers = np.zeros((rw_size, rw_size), dtype=np.int32)
+    markers[fg_seeds] = 1
+    markers[bg_seeds] = 2
+
+    # 3-Channel CIE LAB input normalized to [0, 1]^3 (version-safe channel_axis / multichannel)
+    small_lab_norm = cv2.resize(lab_u8, (rw_size, rw_size), interpolation=cv2.INTER_AREA).astype(np.float64) / 255.0
+    rw_params = inspect.signature(random_walker).parameters
+    rw_kwargs = {"beta": beta, "mode": "bf"}
+    if "channel_axis" in rw_params:
+        rw_kwargs["channel_axis"] = -1
+    else:
+        rw_kwargs["multichannel"] = True
+
+    labels = random_walker(small_lab_norm, markers, **rw_kwargs)
+
+    pred_small = (labels == 1).astype(np.uint8) * 255
+    final_mask = cv2.resize(pred_small, (w_orig, h_orig), interpolation=cv2.INTER_NEAREST)
+    return final_mask, lab_mask_full, markers, image_rgb
+
+print("Shape-Guided Seeds + 3-Channel LAB-Aware Random Walker ready!")
+"""))
+
+    cells.append(code("""
+# ============================================================================
+# EVALUATE SHAPE-GUIDED SEEDS + 3-CHANNEL LAB RANDOM WALKER (128 DEV IMAGES)
+# ============================================================================
+LAB3_RW_DIR = "lab3_shape_rw_results"
+LAB3_RW_MASKS_DIR = os.path.join(LAB3_RW_DIR, "masks")
+LAB3_RW_OVERLAYS_DIR = os.path.join(LAB3_RW_DIR, "overlays")
+os.makedirs(LAB3_RW_MASKS_DIR, exist_ok=True)
+os.makedirs(LAB3_RW_OVERLAYS_DIR, exist_ok=True)
+
+lab3_rw_metrics = []
+lab3_rw_records = []
+shape_rw_by_name = {r["filename"]: r for r in lab_shape_rw_records}
+
+for item in tqdm(dev_items, desc="Shape Seeds + 3-Ch LAB RW (128 Dev Images)"):
+    fname = item["filename"]
+    img_bgr = cv2.imread(item["image_path"])
+    gt_mask = cv2.imread(item["gt_mask_path"], cv2.IMREAD_GRAYSCALE)
+
+    pred_mask, lab_raw, markers, img_rgb = segment_egg_shape_seeds_lab_aware_rw(img_bgr, rw_size=160, beta=130)
+    m = compute_seg_metrics(pred_mask, gt_mask)
+    lab3_rw_metrics.append(m)
+
+    prev_srw = shape_rw_by_name[fname]
+    prev_lrw = lab_rw_by_name[fname]
+    m_lab = lab_c_by_name[fname]
+    m_rw  = rw_e_by_name[fname]
+
+    stem = os.path.splitext(fname)[0]
+    mask_out_path = os.path.join(LAB3_RW_MASKS_DIR, f"{stem}_lab3_rw_mask.png")
+    overlay_out_path = os.path.join(LAB3_RW_OVERLAYS_DIR, f"{stem}_lab3_rw_overlay.jpg")
+    cv2.imwrite(mask_out_path, pred_mask)
+    overlay_rgb = create_egg_overlay(img_rgb, pred_mask, color=(255, 0, 0))
+    cv2.imwrite(overlay_out_path, cv2.cvtColor(overlay_rgb, cv2.COLOR_RGB2BGR))
+
+    lab3_rw_records.append({
+        "filename": fname,
+        "scene_group_id": item["scene_group_id"],
+        "lab3_rw_iou": round(m["iou"], 4),
+        "lab3_rw_dice": round(m["dice"], 4),
+        "gray_shape_rw_iou": prev_srw["shape_rw_iou"],
+        "gray_shape_rw_dice": prev_srw["shape_rw_dice"],
+        "plain_lab_rw_iou": prev_lrw["lab_rw_iou"],
+        "lab_base_iou": round(m_lab["iou"], 4),
+        "rw_base_iou": round(m_rw["iou"], 4),
+        "mask_path": mask_out_path,
+        "overlay_path": overlay_out_path,
+    })
+
+lab3_csv = os.path.join(LAB3_RW_DIR, "lab3_shape_rw_dev_metrics.csv")
+with open(lab3_csv, "w", newline="") as f:
+    writer = csv.DictWriter(f, fieldnames=list(lab3_rw_records[0].keys()))
+    writer.writeheader()
+    writer.writerows(lab3_rw_records)
+
+n_dev = len(lab3_rw_records)
+imp_vs_gray_shape = sum(1 for r in lab3_rw_records if r["lab3_rw_iou"] > r["gray_shape_rw_iou"])
+imp_vs_plain_lrw  = sum(1 for r in lab3_rw_records if r["lab3_rw_iou"] > r["plain_lab_rw_iou"])
+imp_vs_lab        = sum(1 for r in lab3_rw_records if r["lab3_rw_iou"] > r["lab_base_iou"])
+imp_vs_rw         = sum(1 for r in lab3_rw_records if r["lab3_rw_iou"] > r["rw_base_iou"])
+
+print("\\n--- CONTROLLED ABLATION: GRAYSCALE RW vs. 3-CHANNEL LAB-AWARE RW (128 DEV IMAGES) ---")
+print(f"{'Method':<58} | {'Mean IoU':>8} | {'Mean Dice':>9}")
+print("-" * 82)
+print(f"{'1. HSV Thresholding Baseline (Trial A)':<58} | {_avg(trial_a_metrics, 'iou'):>8.4f} | {_avg(trial_a_metrics, 'dice'):>9.4f}")
+print(f"{'2. CIE LAB Thresholding Baseline (Trial C)':<58} | {_avg(trial_c_metrics, 'iou'):>8.4f} | {_avg(trial_c_metrics, 'dice'):>9.4f}")
+print(f"{'3. Standalone Random Walker Baseline (Trial E, Gray)':<58} | {_avg(trial_e_metrics, 'iou'):>8.4f} | {_avg(trial_e_metrics, 'dice'):>9.4f}")
+print(f"{'4. LAB + Random Walker (Raw Seeds, Gray, Sec 16)':<58} | {_avg(lab_rw_metrics, 'iou'):>8.4f} | {_avg(lab_rw_metrics, 'dice'):>9.4f}")
+print(f"{'5. LAB + Shape-Guided Seeds + RW (Gray, Sec 17)':<58} | {_avg(lab_shape_rw_metrics, 'iou'):>8.4f} | {_avg(lab_shape_rw_metrics, 'dice'):>9.4f}")
+print(f"{'6. Shape-Guided Seeds + 3-Ch LAB-Aware RW (Sec 18)':<58} | {_avg(lab3_rw_metrics, 'iou'):>8.4f} | {_avg(lab3_rw_metrics, 'dice'):>9.4f}")
+print("-" * 82)
+print(f"Improved vs. Gray Shape-Guided RW (Sec 17) : {imp_vs_gray_shape}/{n_dev} ({imp_vs_gray_shape/n_dev*100:.1f}%)")
+print(f"Improved vs. Plain LAB + RW (Sec 16)       : {imp_vs_plain_lrw}/{n_dev} ({imp_vs_plain_lrw/n_dev*100:.1f}%)")
+print(f"Improved vs. Standalone LAB Baseline       : {imp_vs_lab}/{n_dev} ({imp_vs_lab/n_dev*100:.1f}%)")
+print(f"Improved vs. Standalone RW Baseline        : {imp_vs_rw}/{n_dev} ({imp_vs_rw/n_dev*100:.1f}%)")
+"""))
+
+    cells.append(md("""
+### 18.1 Visual Comparison: 3-Channel LAB-Aware Random Walker (Best, Median, Worst)
+"""))
+
+    cells.append(code("""
+sorted_lab3 = sorted(lab3_rw_records, key=lambda r: r["lab3_rw_iou"], reverse=True)
+picks_3 = [sorted_lab3[0], sorted_lab3[len(sorted_lab3) // 2], sorted_lab3[-1]]
+tags_3 = ["Best Example", "Median Example", "Worst / Failure Example"]
+
+fig, axes = plt.subplots(len(picks_3), 6, figsize=(24, 12))
+for row_idx, (rec, tag) in enumerate(zip(picks_3, tags_3)):
+    fname = rec["filename"]
+    img_bgr = cv2.imread(summary_map[fname]["image_path"])
+    gt_mask = cv2.imread(summary_map[fname]["mask_path"], cv2.IMREAD_GRAYSCALE)
+    pred_mask, lab_raw, markers, img_rgb = segment_egg_shape_seeds_lab_aware_rw(img_bgr, rw_size=160, beta=130)
+    overlay_rgb = create_egg_overlay(img_rgb, pred_mask, color=(255, 0, 0))
+    short_f = fname.split("_jpg")[0]
+
+    markers_up = cv2.resize(markers.astype(np.uint8), (img_rgb.shape[1], img_rgb.shape[0]), interpolation=cv2.INTER_NEAREST)
+    seed_vis = img_rgb.copy()
+    seed_vis[markers_up == 1] = np.clip(seed_vis[markers_up == 1] * 0.3 + np.array([0, 230, 80]) * 0.7, 0, 255).astype(np.uint8)
+    seed_vis[markers_up == 2] = np.clip(seed_vis[markers_up == 2] * 0.4 + np.array([220, 40, 40]) * 0.6, 0, 255).astype(np.uint8)
+
+    axes[row_idx, 0].imshow(img_rgb)
+    axes[row_idx, 0].set_title(f"{tag}\\n1. Original: {short_f}", fontsize=9, fontweight="bold")
+    axes[row_idx, 0].axis("off")
+
+    axes[row_idx, 1].imshow(gt_mask, cmap="gray")
+    axes[row_idx, 1].set_title("2. SAM 2 Ground Truth", fontsize=9, fontweight="bold")
+    axes[row_idx, 1].axis("off")
+
+    axes[row_idx, 2].imshow(lab_raw, cmap="gray")
+    axes[row_idx, 2].set_title(f"3. Raw LAB Mask\\n(LAB IoU: {rec['lab_base_iou']:.3f})", fontsize=9, color="navy", fontweight="bold")
+    axes[row_idx, 2].axis("off")
+
+    axes[row_idx, 3].imshow(seed_vis)
+    axes[row_idx, 3].set_title("4. Shape-Guided Seeds\\n(Green=FG 1, Red=BG 2)", fontsize=9, color="darkgreen", fontweight="bold")
+    axes[row_idx, 3].axis("off")
+
+    axes[row_idx, 4].imshow(pred_mask, cmap="gray")
+    axes[row_idx, 4].set_title(f"5. 3-Ch LAB+RW Mask\\n(Gray Shape+RW: {rec['gray_shape_rw_iou']:.3f})", fontsize=9, color="purple", fontweight="bold")
+    axes[row_idx, 4].axis("off")
+
+    axes[row_idx, 5].imshow(overlay_rgb)
+    axes[row_idx, 5].set_title(f"6. Final Overlay\\nIoU: {rec['lab3_rw_iou']:.3f} | Dice: {rec['lab3_rw_dice']:.3f}", fontsize=9, color="darkred", fontweight="bold")
+    axes[row_idx, 5].axis("off")
+
+plt.suptitle("Controlled Experiment 3: Shape-Guided Seeds + 3-Channel LAB-Aware Random Walker", fontsize=14, fontweight="bold")
+plt.tight_layout()
+plt.show()
+
+print("\\n--- WORST 5 FAILURE CASES (3-CHANNEL LAB-AWARE RW) ---")
+for r in sorted_lab3[-5:]:
+    print(f"  {r['filename'][:35]:35s} | 3-Ch LAB RW IoU={r['lab3_rw_iou']:.4f} | Gray Shape RW={r['gray_shape_rw_iou']:.4f} | LAB={r['lab_base_iou']:.4f}")
+"""))
+
+    # Cell 19: Task 4 Video Tracking Architecture (Preview)
+    cells.append(md("""
+### 19. Task 4: Video Tracking Architecture Preview
 For Task 4, the assigned YouTube video (`https://www.youtube.com/watch?v=Y4JyV94y2_A`) showcases spinning raw and boiled eggs.
 SAM 2 natively includes `SAM2VideoPredictor` with temporal memory attention to propagate masks across spinning video frames.
 """))
@@ -2285,12 +2528,12 @@ print("SAM 2 Video Predictor class verified:", SAM2VideoPredictor)
 print("Task 4 ready to track individual eggs across the spinning video sequence!")
 """))
 
-    # Cell 19: Summary & Roadmap
+    # Cell 20: Summary & Roadmap
     cells.append(md("""
-### 19. Summary & Assignment Roadmap
+### 20. Summary & Assignment Roadmap
 1. **Task 1 Completed**: Ground truth binary masks generated across all 160 images with verified IoU > 0.95.
 2. **Experiment Log Completed**: Documented Trial 1 (Uncorrected Baseline) $\\to$ Trial 3 (Refined SAM 2) $\\to$ Grounded-SAM 2 & Live SAM 3.
-3. **Task 2 Controlled Classical Ablation**: Implemented **HSV** (A/B), **CIE $L^*a^*b^*$** (C/D), **Random Walker** (E/F), **LAB + Random Walker** (Sec 16), and **LAB + Egg Shape-Guided Seeds + Random Walker** (Sec 17) strictly on the 128 Dev images.
+3. **Task 2 Controlled Classical Ablation**: Implemented **HSV** (A/B), **CIE $L^*a^*b^*$** (C/D), **Random Walker** (E/F), **LAB + Random Walker** (Sec 16), **LAB + Egg Shape-Guided Seeds + RW (Grayscale)** (Sec 17), and **Shape-Guided Seeds + 3-Channel LAB-Aware Random Walker** (Sec 18) strictly on the 128 Dev images.
 4. **Task 3 Roadmap**: Quantitative evaluation (Dice/F1, IoU, Precision, Recall) on the held-out 32 Eval images + Qualitative failure mode analysis.
 5. **Task 4 Roadmap**: Run egg tracking on the YouTube video using SAM 2 Video Predictor.
 """))

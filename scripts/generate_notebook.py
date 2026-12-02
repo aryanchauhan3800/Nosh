@@ -2796,13 +2796,787 @@ _plot_worst_batch(failure_diagnostics[5:10], "Section 20B: 10 Worst Dev Failures
 """))
 
     # =========================================================================
-    # SECTION 21: TASK 3 — HELD-OUT EVALUATION ON THE 32 EVAL IMAGES
+    # SECTION 21: IMPROVING FOREGROUND SEED SELECTION IN CLAHE -> HSV -> GRABCUT
     # =========================================================================
     cells.append(md("""
 ---
-## 21. Task 3: Evaluation & Qualitative Analysis on Held-Out Eval Split (32 Images)
+## 21. Experiment: Improving Foreground Seed Selection (`CLAHE` $\\to$ `HSV` $\\to$ `Connected Components` $\\to$ `Candidate Validation` $\\to$ `Foreground Seed Refinement` $\\to$ `GrabCut`)
 
-Now we run our **HSV (Trial B)**, **LAB (Trial D)**, **`HSV + LAB + GrabCut` (Trial G)**, **`HSV + Canny + GrabCut` (Trial H)**, and **`CLAHE -> HSV -> GrabCut` (Trial I)** once on the **32 strictly held-out Evaluation (`eval`) images**, treating Task 1 **SAM 2** masks as Ground Truth.
+To directly address the **Decoy Contour / Seed Hijack** failures found in Section 20 **without altering the original `CLAHE -> HSV -> GrabCut` baseline**, we build a separate configurable pipeline and run a controlled 4-arm ablation on the exact same **128 Development images** against independent **SAM 2** reference masks:
+
+| Experiment | Pipeline |
+|---|---|
+| **Baseline** | `CLAHE -> HSV -> GrabCut` *(original `segment_egg_clahe_hsv_grabcut`, unchanged)* |
+| **Experiment A** | `Baseline + Connected Components` *(`cv2.connectedComponentsWithStats`, preserving multiple plausible regions)* |
+| **Experiment B** | `Experiment A + Candidate Validation` *(configurable Area + Ellipse Fitting + HSV/LAB Colour Consistency + Spatial/Surround Contrast + Uncertain Flagging)* |
+| **Experiment C** | `Experiment B + Foreground Seed Refinement` *(safer morphological erosion core `GC_FGD`, remaining candidate `GC_PR_FGD`, outside halo `GC_PR_BGD`, far exterior `GC_BGD`, GrabCut on **original colour image**)* |
+"""))
+
+    cells.append(code("""
+# ============================================================================
+# SECTION 21A: MODULAR CONFIGURABLE PIPELINE FOR EXPERIMENTS A, B, AND C
+# (Baseline `segment_egg_clahe_hsv_grabcut` remains 100% unchanged; zero GT leakage)
+# ============================================================================
+import os, csv, time, cv2, numpy as np, matplotlib.pyplot as plt
+try:
+    from tqdm.auto import tqdm
+except Exception:
+    def tqdm(x, **kwargs):
+        return x
+
+SEED_EXP_CFG = {
+    # Stage 1: CLAHE + HSV Mask Extraction (matches Baseline color ranges)
+    "clahe_clip_limit": 2.0,
+    "clahe_tile_grid": (8, 8),
+    "hsv_open_k": 5,
+    "hsv_close_k": 7,            # Gentler close before CC so eggs stay distinct from adjacent walls/trays
+    # Stage 2A: Connected Components Filtering
+    "cc_min_area_frac": 0.004,
+    "cc_max_area_frac": 0.85,
+    "cc_min_area_px": 400,
+    # Stage 2B: Multi-Cue Candidate Validation (No single hard-coded egg size/shape rule)
+    "area_soft_min_frac": 0.020,
+    "area_soft_max_frac": 0.72,
+    "ar_ideal": 1.35,            # Egg aspect center (gentle bell across [1.0, 2.8+])
+    "ar_sigma": 0.75,
+    "ar_max_soft": 3.4,
+    "orig_L_floor": 80.0,
+    "orig_L_range": 95.0,
+    "orig_S_soft_max": 58.0,
+    "orig_S_decay": 75.0,
+    "std_L_scale": 52.0,         # Penalizes noisy printed/textured regions
+    "std_S_scale": 42.0,
+    "surround_dilate_k": 17,
+    "surround_dE_scale": 34.0,
+    "edge_grad_scale": 26.0,
+    "border_free_frac": 0.30,    # Allows cropped eggs while penalizing huge border-spanning walls/trays
+    "border_pen_span": 0.55,
+    "centrality_base": 0.65,
+    "w_ellipse": 0.30,
+    "w_color": 0.28,
+    "w_spatial": 0.27,
+    "w_area": 0.15,
+    "min_candidate_score": 0.38,
+    "uncertainty_score_thresh": 0.46,  # Flag ambiguous images instead of locking hard GC_FGD decoy seeds
+    # Cohesive fragment merging (e.g., egg bisected by thin green stem/leaves)
+    "fragment_keep_thresh": 0.36,
+    "fragment_dist_frac": 0.14,
+    "fragment_color_de_max": 24.0,
+    "max_combined_ar": 2.8,
+    # Stage 2C: Foreground Seed Refinement
+    "fg_erode_frac": 0.18,       # Adaptive erosion radius relative to equiv minor radius
+    "fg_erode_min_r": 5,
+    "fg_erode_max_r": 16,
+    "rim_exclude_px": 3,         # Boundary pixels are NEVER marked GC_FGD
+    "dist_fg_fallback_frac": 0.55,
+    "halo_dilate_k": 25,
+    "grabcut_iters": 5,
+    "post_close_k": 5,
+}
+
+
+def extract_clahe_hsv_raw_mask(image_rgb, cfg=None):
+    \"\"\"Compute CLAHE image and raw HSV binary mask (before component selection).\"\"\"
+    c = SEED_EXP_CFG if cfg is None else cfg
+    clahe_rgb = apply_clahe_rgb(image_rgb, clip_limit=c["clahe_clip_limit"], tile_grid=c["clahe_tile_grid"])
+    blurred = cv2.GaussianBlur(clahe_rgb, (5, 5), 0)
+    hsv = cv2.cvtColor(blurred, cv2.COLOR_RGB2HSV)
+
+    m_neu = cv2.inRange(hsv, np.array([0, 0, 115], dtype=np.uint8), np.array([179, 65, 255], dtype=np.uint8))
+    m_wl = cv2.inRange(hsv, np.array([0, 0, 100], dtype=np.uint8), np.array([26, 95, 255], dtype=np.uint8))
+    m_wh = cv2.inRange(hsv, np.array([165, 0, 100], dtype=np.uint8), np.array([179, 95, 255], dtype=np.uint8))
+    raw_hsv = cv2.bitwise_or(m_neu, cv2.bitwise_or(m_wl, m_wh))
+
+    ko = c["hsv_open_k"]
+    kc = c["hsv_close_k"]
+    clean = cv2.morphologyEx(raw_hsv, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ko, ko)))
+    clean = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kc, kc)))
+    return clahe_rgb, raw_hsv, clean
+
+
+def extract_connected_candidates(clean_hsv_mask, cfg=None):
+    \"\"\"
+    Section 2A: Use cv2.connectedComponentsWithStats() to separate regions and
+    preserve multiple plausible candidates instead of forcing the largest contour.
+    \"\"\"
+    c = SEED_EXP_CFG if cfg is None else cfg
+    h_img, w_img = clean_hsv_mask.shape
+    total_px = float(h_img * w_img)
+    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats((clean_hsv_mask > 0).astype(np.uint8), connectivity=8)
+
+    candidates = []
+    plausible_union = np.zeros((h_img, w_img), dtype=np.uint8)
+    for lbl in range(1, num_labels):
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        area_frac = area / total_px
+        if area < c["cc_min_area_px"] or area_frac < c["cc_min_area_frac"] or area_frac > c["cc_max_area_frac"]:
+            continue
+        x, y, bw, bh, _ = stats[lbl]
+        cx, cy = float(centroids[lbl][0]), float(centroids[lbl][1])
+        comp_mask = np.where(labels == lbl, 255, 0).astype(np.uint8)
+        plausible_union[comp_mask > 0] = 255
+        candidates.append({
+            "label": int(lbl),
+            "area": area,
+            "area_frac": float(area_frac),
+            "bbox": (int(x), int(y), int(bw), int(bh)),
+            "centroid": (cx, cy),
+            "mask": comp_mask,
+        })
+    return num_labels, labels, plausible_union, candidates
+
+
+def validate_egg_candidates(image_rgb, candidates, cfg=None):
+    \"\"\"
+    Section 2B: Multi-cue scoring (Area + Ellipse Fit + HSV/LAB Colour + Spatial/Surround)
+    with uncertain-image flagging instead of forced bad selection.
+    \"\"\"
+    c = SEED_EXP_CFG if cfg is None else cfg
+    h_img, w_img = image_rgb.shape[:2]
+    total_px = float(h_img * w_img)
+    img_diag = float(np.hypot(h_img, w_img))
+
+    if not candidates:
+        return [], np.zeros((h_img, w_img), dtype=np.uint8), True, 0.0
+
+    blurred = cv2.GaussianBlur(image_rgb, (5, 5), 0)
+    orig_hsv = cv2.cvtColor(blurred, cv2.COLOR_RGB2HSV).astype(np.float32)
+    orig_lab = cv2.cvtColor(blurred, cv2.COLOR_RGB2LAB).astype(np.float32)
+    L_ch = orig_lab[..., 0]
+    gx = cv2.Sobel(L_ch, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(L_ch, cv2.CV_32F, 0, 1, ksize=3)
+    grad_mag = np.sqrt(gx ** 2 + gy ** 2)
+
+    border_band = np.zeros((h_img, w_img), dtype=bool)
+    border_band[:3, :] = True; border_band[-3:, :] = True
+    border_band[:, :3] = True; border_band[:, -3:] = True
+
+    k_ring = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (c["surround_dilate_k"], c["surround_dilate_k"]))
+    k_rim = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+
+    scored = []
+    for cand in candidates:
+        m = cand["mask"]
+        m_b = m > 0
+        area = cand["area"]
+        area_frac = cand["area_frac"]
+
+        # 1. Area score (broad plateau supporting small far eggs up to macro eggs)
+        area_low = min(1.0, area_frac / c["area_soft_min_frac"])
+        area_high = max(0.25, 1.0 - max(0.0, area_frac - c["area_soft_max_frac"]) / 0.20)
+        area_score = float(area_low * area_high)
+
+        # 2. Ellipse fitting + Solidity
+        cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not cnts:
+            continue
+        cnt = max(cnts, key=cv2.contourArea)
+        hull_area = float(cv2.contourArea(cv2.convexHull(cnt)))
+        solidity = float(area) / max(1.0, hull_area)
+
+        ellipse_mask = np.zeros((h_img, w_img), dtype=np.uint8)
+        if len(cnt) >= 5:
+            ell = cv2.fitEllipse(cnt)
+            (ex, ey), (ax1, ax2), ang = ell
+            minor_ax, major_ax = max(1.0, min(ax1, ax2)), max(1.0, max(ax1, ax2))
+            aspect_ratio = major_ax / minor_ax
+            try:
+                cv2.ellipse(ellipse_mask, ell, 255, thickness=-1)
+            except Exception:
+                ellipse_mask = m.copy()
+        else:
+            rect = cv2.minAreaRect(cnt)
+            rw, rh = max(1.0, rect[1][0]), max(1.0, rect[1][1])
+            minor_ax, major_ax = min(rw, rh), max(rw, rh)
+            aspect_ratio = major_ax / minor_ax
+            box = np.int32(cv2.boxPoints(rect))
+            cv2.drawContours(ellipse_mask, [box], 0, 255, thickness=-1)
+
+        ell_b = ellipse_mask > 0
+        ell_inter = float(np.sum(m_b & ell_b))
+        ell_union = float(np.sum(m_b | ell_b))
+        ellipse_iou = ell_inter / max(1.0, ell_union)
+        if aspect_ratio > c["ar_max_soft"]:
+            ar_score = max(0.1, float(np.exp(-((aspect_ratio - c["ar_ideal"]) / c["ar_sigma"]) ** 2)) * 0.6)
+        else:
+            ar_score = float(np.exp(-((aspect_ratio - c["ar_ideal"]) / c["ar_sigma"]) ** 2))
+        ellipse_score = float(0.45 * ellipse_iou + 0.35 * solidity + 0.20 * ar_score)
+
+        # 3. Colour consistency inside original RGB (HSV + LAB)
+        mean_L = float(np.mean(L_ch[m_b]))
+        mean_a = float(np.mean(orig_lab[..., 1][m_b]))
+        mean_b = float(np.mean(orig_lab[..., 2][m_b]))
+        std_L = float(np.std(L_ch[m_b]))
+        mean_S = float(np.mean(orig_hsv[..., 1][m_b]))
+        std_S = float(np.std(orig_hsv[..., 1][m_b]))
+
+        bright_score = float(np.clip((mean_L - c["orig_L_floor"]) / c["orig_L_range"], 0.05, 1.0))
+        chroma_score = float(np.clip(1.0 - max(0.0, mean_S - c["orig_S_soft_max"]) / c["orig_S_decay"], 0.15, 1.0))
+        uniform_score = float(np.exp(-std_L / c["std_L_scale"]) * (0.5 + 0.5 * np.exp(-std_S / c["std_S_scale"])))
+        color_score = float(0.40 * bright_score + 0.35 * chroma_score + 0.25 * uniform_score)
+
+        # 4. Spatial consistency (surrounding contrast + rim gradient + border framing + gentle centrality)
+        dil_m = cv2.dilate(m, k_ring)
+        ring_b = (dil_m > 0) & (~m_b)
+        if np.any(ring_b):
+            rL = float(np.mean(L_ch[ring_b]))
+            ra = float(np.mean(orig_lab[..., 1][ring_b]))
+            rb = float(np.mean(orig_lab[..., 2][ring_b]))
+            surround_dE = float(np.sqrt((mean_L - rL) ** 2 + 0.7 * (mean_a - ra) ** 2 + 0.7 * (mean_b - rb) ** 2))
+        else:
+            surround_dE = 0.0
+        surround_score = min(1.0, surround_dE / c["surround_dE_scale"])
+
+        rim_b = (m_b) & (cv2.erode(m, k_rim) == 0)
+        rim_grad = float(np.mean(grad_mag[rim_b])) if np.any(rim_b) else 0.0
+        grad_score = min(1.0, rim_grad / c["edge_grad_scale"])
+
+        perim_total = max(1, int(np.sum(rim_b)))
+        border_perim_frac = float(np.sum(rim_b & border_band)) / float(perim_total)
+        border_score = float(np.clip(1.0 - max(0.0, border_perim_frac - c["border_free_frac"]) / c["border_pen_span"], 0.05, 1.0))
+
+        cx, cy = cand["centroid"]
+        center_dist = np.hypot(cx - w_img / 2.0, cy - h_img / 2.0) / max(1.0, np.hypot(w_img / 2.0, h_img / 2.0))
+        centrality = c["centrality_base"] + (1.0 - c["centrality_base"]) * (1.0 - center_dist)
+        spatial_score = float(0.40 * surround_score + 0.25 * grad_score + 0.20 * border_score + 0.15 * centrality)
+
+        raw_composite = (
+            c["w_ellipse"] * ellipse_score
+            + c["w_color"] * color_score
+            + c["w_spatial"] * spatial_score
+            + c["w_area"] * area_score
+        )
+        # Soft guard against extreme non-egg slabs/walls touching >60% perimeter on frame edge
+        guard = 0.45 if (border_perim_frac > 0.62 and ellipse_iou < 0.55) else 1.0
+        total_score = float(raw_composite * guard)
+
+        scored.append({
+            **cand,
+            "score": total_score,
+            "area_score": area_score,
+            "ellipse_score": ellipse_score,
+            "ellipse_iou": ellipse_iou,
+            "solidity": solidity,
+            "aspect_ratio": aspect_ratio,
+            "color_score": color_score,
+            "spatial_score": spatial_score,
+            "surround_dE": surround_dE,
+            "rim_grad": rim_grad,
+            "border_perim_frac": border_perim_frac,
+            "mean_lab": np.array([mean_L, mean_a, mean_b], dtype=np.float32),
+        })
+
+    if not scored:
+        return [], np.zeros((h_img, w_img), dtype=np.uint8), True, 0.0
+
+    scored.sort(key=lambda r: r["score"], reverse=True)
+    best = scored[0]
+    best_score = float(best["score"])
+    is_uncertain = best_score < c["uncertainty_score_thresh"]
+
+    selected_mask = np.zeros((h_img, w_img), dtype=np.uint8)
+    selected_list = []
+    if best_score >= c["min_candidate_score"]:
+        selected_list.append(best)
+        selected_mask[best["mask"] > 0] = 255
+        # Preserve nearby color-consistent fragments belonging to the same occluded egg (e.g., leaves splitting one egg)
+        bx, by, bw, bh = best["bbox"]
+        for cand in scored[1:]:
+            if cand["score"] < c["fragment_keep_thresh"]:
+                continue
+            cx2, cy2, bw2, bh2 = cand["bbox"]
+            gap_x = max(0, max(bx, cx2) - min(bx + bw, cx2 + bw2))
+            gap_y = max(0, max(by, cy2) - min(by + bh, cy2 + bh2))
+            box_gap = float(np.hypot(gap_x, gap_y))
+            color_dE = float(np.linalg.norm(best["mean_lab"] - cand["mean_lab"]))
+            if box_gap <= c["fragment_dist_frac"] * img_diag and color_dE <= c["fragment_color_de_max"]:
+                test_union = cv2.bitwise_or(selected_mask, cand["mask"])
+                t_cnts, _ = cv2.findContours(test_union, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                all_pts = np.vstack(t_cnts) if t_cnts else None
+                if all_pts is not None and len(all_pts) >= 5:
+                    rect = cv2.minAreaRect(all_pts)
+                    rw, rh = max(1.0, rect[1][0]), max(1.0, rect[1][1])
+                    if max(rw, rh) / min(rw, rh) <= c["max_combined_ar"]:
+                        selected_mask = test_union
+                        selected_list.append(cand)
+    else:
+        # Unreliable image: keep best low-confidence candidate ONLY as soft reference (flagged uncertain!)
+        selected_list.append(best)
+        selected_mask[best["mask"] > 0] = 255
+
+    for cand in scored:
+        cand["selected"] = cand["label"] in {s["label"] for s in selected_list}
+
+    return scored, selected_mask, is_uncertain, best_score
+
+
+def build_refined_grabcut_seed_mask(candidate_mask, is_uncertain=False, cfg=None):
+    \"\"\"
+    Section 2C: Morphological Foreground Seed Refinement.
+    Produces 4 mutually-exclusive GrabCut labels:
+      - GC_FGD (1): Safe eroded interior core (boundary rim pixels excluded!)
+      - GC_PR_FGD (3): Remaining candidate region (border/uncertain shell pixels)
+      - GC_PR_BGD (2): Transition ring immediately outside candidate
+      - GC_BGD (0): Confident exterior sufficiently far outside candidate
+    If `is_uncertain` is True, omits hard GC_FGD lock so no decoy is cemented.
+    \"\"\"
+    c = SEED_EXP_CFG if cfg is None else cfg
+    h_img, w_img = candidate_mask.shape
+    gc_mask = np.full((h_img, w_img), cv2.GC_BGD, dtype=np.uint8)
+    cand_b = candidate_mask > 0
+    if not np.any(cand_b):
+        return gc_mask
+
+    # Probable background outside candidate halo; Probable foreground across candidate
+    hk = c["halo_dilate_k"]
+    halo = cv2.dilate(candidate_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (hk, hk)))
+    gc_mask[halo > 0] = cv2.GC_PR_BGD
+    gc_mask[cand_b] = cv2.GC_PR_FGD
+
+    if is_uncertain:
+        # Avoid cementing hard GC_FGD seeds when candidate confidence is unreliable
+        return gc_mask
+
+    # Exclude uncertain boundary rim pixels from ever entering Definite FG
+    rim_r = max(1, c["rim_exclude_px"])
+    inner_safe = cv2.erode(candidate_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rim_r + 1, 2 * rim_r + 1)))
+
+    # Adaptive morphological erosion per connected component to keep safe core without dropping valid medium fragments
+    num_l, labels, stats, _ = cv2.connectedComponentsWithStats(cand_b.astype(np.uint8), connectivity=8)
+    fg_core = np.zeros((h_img, w_img), dtype=np.uint8)
+    for lbl in range(1, num_l):
+        comp_area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if comp_area < 200:
+            continue
+        comp_m = np.where(labels == lbl, 255, 0).astype(np.uint8)
+        equiv_r = np.sqrt(comp_area / np.pi)
+        er = int(np.clip(c["fg_erode_frac"] * equiv_r, c["fg_erode_min_r"], c["fg_erode_max_r"]))
+        eroded = cv2.erode(comp_m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * er + 1, 2 * er + 1)))
+        if np.sum(eroded > 0) < 120:
+            dist = cv2.distanceTransform((comp_m > 0).astype(np.uint8), cv2.DIST_L2, 5)
+            eroded = np.where(dist >= c["dist_fg_fallback_frac"] * float(dist.max()), 255, 0).astype(np.uint8)
+        eroded = cv2.bitwise_and(eroded, inner_safe)
+        fg_core[eroded > 0] = 255
+
+    gc_mask[fg_core > 0] = cv2.GC_FGD
+    return gc_mask
+
+
+def run_grabcut_with_original_rgb(image_rgb, gc_init_mask, seed_support_mask, cfg=None):
+    \"\"\"
+    Section 2D: Run GrabCut on the original colour image with the 4-class mask,
+    preserving refined components seeded by `seed_support_mask`.
+    \"\"\"
+    c = SEED_EXP_CFG if cfg is None else cfg
+    h_img, w_img = image_rgb.shape[:2]
+    gc_work = gc_init_mask.copy()
+
+    has_fg = np.any((gc_work == cv2.GC_FGD) | (gc_work == cv2.GC_PR_FGD))
+    has_bg = np.any((gc_work == cv2.GC_BGD) | (gc_work == cv2.GC_PR_BGD))
+    if not has_fg or not has_bg:
+        return np.zeros((h_img, w_img), dtype=np.uint8)
+
+    bgd_model = np.zeros((1, 65), np.float64)
+    fgd_model = np.zeros((1, 65), np.float64)
+    img_bgr = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2BGR)
+
+    try:
+        cv2.grabCut(img_bgr, gc_work, None, bgd_model, fgd_model, c["grabcut_iters"], cv2.GC_INIT_WITH_MASK)
+        raw_gc = np.where((gc_work == cv2.GC_FGD) | (gc_work == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
+    except Exception:
+        raw_gc = seed_support_mask.copy()
+
+    filled = _fill_internal_holes(raw_gc)
+    # Retain only connected components that touch the foreground seed support (prevents stray corner islands)
+    num_l, labels, stats, _ = cv2.connectedComponentsWithStats((filled > 0).astype(np.uint8), connectivity=8)
+    out_mask = np.zeros((h_img, w_img), dtype=np.uint8)
+    supp_b = seed_support_mask > 0
+    for lbl in range(1, num_l):
+        if int(stats[lbl, cv2.CC_STAT_AREA]) < 300:
+            continue
+        comp_b = labels == lbl
+        if np.any(comp_b & supp_b):
+            out_mask[comp_b] = 255
+
+    if np.sum(out_mask > 0) == 0:
+        out_mask = filled.copy()
+
+    pk = c["post_close_k"]
+    if np.sum(out_mask > 0) > 0:
+        out_mask = cv2.morphologyEx(out_mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (pk, pk)))
+    return out_mask
+
+
+def run_seed_selection_pipeline(image_rgb, mode="exp_c", cfg=None):
+    \"\"\"
+    Unified runner for Experiments A, B, and C (while Baseline stays in segment_egg_clahe_hsv_grabcut).
+      - exp_a: CLAHE -> HSV -> Connected Components (preserve plausible CCs) -> Baseline Trimap -> GrabCut(Orig)
+      - exp_b: Exp A + Candidate Validation -> Baseline Trimap -> GrabCut(Orig)
+      - exp_c: Exp B + Morphological Seed Refinement (4-class) -> GrabCut(Orig)
+    \"\"\"
+    c = SEED_EXP_CFG if cfg is None else cfg
+    clahe_rgb, raw_hsv, clean_hsv = extract_clahe_hsv_raw_mask(image_rgb, cfg=c)
+    num_cc, cc_labels, cc_union, candidates = extract_connected_candidates(clean_hsv, cfg=c)
+
+    if mode == "exp_a":
+        if np.sum(cc_union > 0) == 0:
+            cc_union = clean_hsv.copy()
+        gc_init = build_clahe_hsv_grabcut_mask(cc_union)
+        gc_vis = gc_init.copy()
+        final_mask = run_grabcut_with_original_rgb(image_rgb, gc_init, cc_union, cfg=c)
+        return {
+            "final_mask": final_mask,
+            "clahe_rgb": clahe_rgb,
+            "raw_hsv": raw_hsv,
+            "clean_hsv": clean_hsv,
+            "cc_labels": cc_labels,
+            "selected_mask": cc_union,
+            "gc_trimap": gc_vis,
+            "candidates": candidates,
+            "is_uncertain": False,
+            "best_score": 1.0,
+        }
+
+    scored_cands, selected_mask, is_uncertain, best_score = validate_egg_candidates(image_rgb, candidates, cfg=c)
+    if mode == "exp_b":
+        gc_init = build_clahe_hsv_grabcut_mask(selected_mask)
+        gc_vis = gc_init.copy()
+        final_mask = run_grabcut_with_original_rgb(image_rgb, gc_init, selected_mask, cfg=c)
+    elif mode == "exp_c":
+        gc_init = build_refined_grabcut_seed_mask(selected_mask, is_uncertain=is_uncertain, cfg=c)
+        gc_vis = gc_init.copy()
+        final_mask = run_grabcut_with_original_rgb(image_rgb, gc_init, selected_mask, cfg=c)
+    else:
+        raise ValueError(f"Unknown mode: {mode}")
+
+    return {
+        "final_mask": final_mask,
+        "clahe_rgb": clahe_rgb,
+        "raw_hsv": raw_hsv,
+        "clean_hsv": clean_hsv,
+        "cc_labels": cc_labels,
+        "selected_mask": selected_mask,
+        "gc_trimap": gc_vis,
+        "candidates": scored_cands,
+        "is_uncertain": is_uncertain,
+        "best_score": best_score,
+    }
+
+print("Experiments A, B, and C (Connected Components + Validation + Seed Refinement) ready!")
+"""))
+
+    cells.append(code("""
+# ============================================================================
+# SECTION 21B: EVALUATE ALL 4 EXPERIMENTS ON ALL 128 DEV IMAGES (SAM 2 GT REF)
+# ============================================================================
+SEED_EXP_DIR = "seed_refinement_results"
+os.makedirs(SEED_EXP_DIR, exist_ok=True)
+
+def _compute_arm_metrics(pred_mask, gc_trimap, gt_mask):
+    gt_b = gt_mask > 0
+    pr_b = pred_mask > 0
+    gt_area = max(1, int(np.sum(gt_b)))
+
+    fg_seeds = (gc_trimap == cv2.GC_FGD)
+    fg_seed_cnt = int(np.sum(fg_seeds))
+    seed_tp = int(np.sum(fg_seeds & gt_b))
+    seed_prec = float(seed_tp) / float(fg_seed_cnt) if fg_seed_cnt > 0 else 0.0
+    seed_rec = float(seed_tp) / float(gt_area)
+
+    m = compute_seg_metrics(pred_mask, gt_mask)
+    bf1 = compute_boundary_f1(pred_mask, gt_mask, tol=3)
+    fp_pct = 100.0 * float(np.sum(pr_b & (~gt_b))) / float(gt_area)
+    fn_pct = 100.0 * float(np.sum((~pr_b) & gt_b)) / float(gt_area)
+    return {
+        "seed_count": fg_seed_cnt,
+        "seed_prec": seed_prec,
+        "seed_rec": seed_rec,
+        "iou": float(m["iou"]),
+        "dice": float(m["dice"]),
+        "bf1": float(bf1),
+        "fp_pct": fp_pct,
+        "fn_pct": fn_pct,
+    }
+
+exp_names = ["baseline", "exp_a", "exp_b", "exp_c"]
+exp_labels = {
+    "baseline": "Baseline: CLAHE -> HSV -> GrabCut",
+    "exp_a": "Exp A: Baseline + Connected Components",
+    "exp_b": "Exp B: Exp A + Candidate Validation",
+    "exp_c": "Exp C: Exp B + Seed Refinement",
+}
+exp_metrics = {k: [] for k in exp_names}
+exp_dev_records = []
+
+for item in tqdm(dev_items, desc="Evaluating 4 Seed-Selection Experiments (128 Dev Images)"):
+    fname = item["filename"]
+    img_rgb = cv2.cvtColor(cv2.imread(item["image_path"]), cv2.COLOR_BGR2RGB)
+    gt_mask = cv2.imread(item["gt_mask_path"], cv2.IMREAD_GRAYSCALE)
+
+    # 1. Baseline (unchanged)
+    b_pred, _, _, b_trimap = segment_egg_clahe_hsv_grabcut(img_rgb)
+    mb = _compute_arm_metrics(b_pred, b_trimap, gt_mask)
+    exp_metrics["baseline"].append(mb)
+
+    # 2. Experiment A
+    ra = run_seed_selection_pipeline(img_rgb, mode="exp_a")
+    ma = _compute_arm_metrics(ra["final_mask"], ra["gc_trimap"], gt_mask)
+    exp_metrics["exp_a"].append(ma)
+
+    # 3. Experiment B
+    rb = run_seed_selection_pipeline(img_rgb, mode="exp_b")
+    m_b = _compute_arm_metrics(rb["final_mask"], rb["gc_trimap"], gt_mask)
+    m_b["uncertain"] = bool(rb["is_uncertain"])
+    exp_metrics["exp_b"].append(m_b)
+
+    # 4. Experiment C
+    rc = run_seed_selection_pipeline(img_rgb, mode="exp_c")
+    mc = _compute_arm_metrics(rc["final_mask"], rc["gc_trimap"], gt_mask)
+    mc["uncertain"] = bool(rc["is_uncertain"])
+    exp_metrics["exp_c"].append(mc)
+
+    exp_dev_records.append({
+        "filename": fname,
+        "base_seed_prec": round(mb["seed_prec"], 4),
+        "base_seed_rec": round(mb["seed_rec"], 4),
+        "base_iou": round(mb["iou"], 4),
+        "base_dice": round(mb["dice"], 4),
+        "base_bf1": round(mb["bf1"], 4),
+        "base_fp_pct": round(mb["fp_pct"], 2),
+        "base_fn_pct": round(mb["fn_pct"], 2),
+        "exp_a_iou": round(ma["iou"], 4),
+        "exp_b_iou": round(m_b["iou"], 4),
+        "exp_c_seed_prec": round(mc["seed_prec"], 4),
+        "exp_c_seed_rec": round(mc["seed_rec"], 4),
+        "exp_c_iou": round(mc["iou"], 4),
+        "exp_c_dice": round(mc["dice"], 4),
+        "exp_c_bf1": round(mc["bf1"], 4),
+        "exp_c_fp_pct": round(mc["fp_pct"], 2),
+        "exp_c_fn_pct": round(mc["fn_pct"], 2),
+        "exp_c_uncertain": bool(rc["is_uncertain"]),
+        "exp_c_best_score": round(float(rc["best_score"]), 4),
+        "delta_iou_c_vs_base": round(mc["iou"] - mb["iou"], 4),
+    })
+
+exp_csv = os.path.join(SEED_EXP_DIR, "seed_refinement_128dev_comparison.csv")
+with open(exp_csv, "w", newline="") as f:
+    writer = csv.DictWriter(f, fieldnames=list(exp_dev_records[0].keys()))
+    writer.writeheader()
+    writer.writerows(exp_dev_records)
+
+print("\\n--- CONTROLLED COMPARISON ON 128 DEV IMAGES (ALL THRESHOLDS FIXED, SAM 2 AS INDEPENDENT REF) ---")
+print(f"{'Experiment':<40} | {'SeedPrec':>8} | {'SeedRec':>8} | {'IoU':>7} | {'Dice':>7} | {'BF1':>7} | {'FP%':>7} | {'FN%':>7} | {'IoU>=0.85':>9}")
+print("-" * 121)
+for k in exp_names:
+    ms = exp_metrics[k]
+    ag85 = 100.0 * float(np.mean([1.0 if x["iou"] >= 0.85 else 0.0 for x in ms]))
+    print(
+        f"{exp_labels[k]:<40} | "
+        f"{_avg(ms, 'seed_prec'):>8.4f} | "
+        f"{_avg(ms, 'seed_rec'):>8.4f} | "
+        f"{_avg(ms, 'iou'):>7.4f} | "
+        f"{_avg(ms, 'dice'):>7.4f} | "
+        f"{_avg(ms, 'bf1'):>7.4f} | "
+        f"{_avg(ms, 'fp_pct'):>6.1f}% | "
+        f"{_avg(ms, 'fn_pct'):>6.1f}% | "
+        f"{ag85:>8.1f}%"
+    )
+
+# Consistency & Regression Audit (Verify good images are not damaged)
+good_base = [r for r in exp_dev_records if r["base_iou"] >= 0.85]
+harmed_good = [r for r in good_base if r["delta_iou_c_vs_base"] < -0.03]
+improved_all = [r for r in exp_dev_records if r["delta_iou_c_vs_base"] > 0.02]
+degraded_all = [r for r in exp_dev_records if r["delta_iou_c_vs_base"] < -0.02]
+uncertain_c = [r for r in exp_dev_records if r["exp_c_uncertain"]]
+base_iou_std = float(np.std([r["base_iou"] for r in exp_dev_records]))
+expc_iou_std = float(np.std([r["exp_c_iou"] for r in exp_dev_records]))
+seed_prec_nonempty_c = [m["seed_prec"] for m in exp_metrics["exp_c"] if m["seed_count"] > 0]
+
+print("\\n--- CONSISTENCY & NON-REGRESSION CHECK (128 DEV IMAGES) ---")
+print(f"IoU StdDev (lower = more consistent): Baseline = {base_iou_std:.4f} -> Exp C = {expc_iou_std:.4f}")
+print(f"Images improved (Delta IoU > +0.02): {len(improved_all)}/128 ({len(improved_all)/128*100:.1f}%)")
+print(f"Images degraded (Delta IoU < -0.02): {len(degraded_all)}/128 ({len(degraded_all)/128*100:.1f}%)")
+print(f"Already good images (Baseline IoU >= 0.85): {len(good_base)}/128 -> Damaged (drop > 0.03): {len(harmed_good)}/{len(good_base)}")
+print(f"Exp C Uncertain flags raised: {len(uncertain_c)}/128 | Exp C Confident FG Seed Prec: {np.mean(seed_prec_nonempty_c) if seed_prec_nonempty_c else 0.0:.4f}")
+"""))
+
+    cells.append(code("""
+# ============================================================================
+# SECTION 21C: TARGETED FAILURE ANALYSIS ON THE 10 NAMED DEV IMAGES + REFERENCE ALIGNMENT CHECK
+# ============================================================================
+TARGET_10_PREFIXES = [
+    "not_damaged_139",
+    "not_damaged_13",
+    "not_damaged_24",
+    "not_damaged_53",
+    "not_damaged_85",
+    "not_damaged_95",
+    "not_damaged_140",
+    "not_damaged_147",
+    "not_damaged_121",
+    "not_damaged_134",
+]
+
+def _verify_sam_target_alignment(pred_mask, candidates, gt_mask, h_img, w_img):
+    \"\"\"
+    Verify whether prediction and SAM 2 GT correspond to the same intended egg before
+    interpreting low/zero-IoU errors (handles multi-egg scenes & disconnected GT regions).
+    \"\"\"
+    gt_b = gt_mask > 0
+    pr_b = pred_mask > 0
+    img_diag = float(np.hypot(h_img, w_img))
+
+    num_gt_cc, gt_lbls, gt_stats, gt_cents = cv2.connectedComponentsWithStats(gt_b.astype(np.uint8), connectivity=8)
+    valid_gt_ccs = [(i, int(gt_stats[i, cv2.CC_STAT_AREA]), gt_cents[i]) for i in range(1, num_gt_cc) if int(gt_stats[i, cv2.CC_STAT_AREA]) >= 200]
+    gt_cc_count = len(valid_gt_ccs)
+
+    best_cc_iou = 0.0
+    best_cc_label = -1
+    plausible_egg_cands = [c for c in candidates if c.get("score", 0.0) >= SEED_EXP_CFG["min_candidate_score"]]
+    for c in candidates:
+        ciou = float(compute_seg_metrics(c["mask"], gt_mask)["iou"])
+        if ciou > best_cc_iou:
+            best_cc_iou = ciou
+            best_cc_label = c["label"]
+
+    if np.sum(pr_b) == 0:
+        return "EMPTY_PRED", 1.0, gt_cc_count, len(plausible_egg_cands), best_cc_iou
+
+    M_pr = cv2.moments(pr_b.astype(np.uint8))
+    if M_pr["m00"] > 0 and valid_gt_ccs:
+        px, py = M_pr["m10"] / M_pr["m00"], M_pr["m01"] / M_pr["m00"]
+        min_dist = min(float(np.hypot(px - gx, py - gy)) for _, _, (gx, gy) in valid_gt_ccs)
+        norm_dist = min_dist / max(1.0, img_diag)
+    else:
+        norm_dist = 1.0
+
+    pred_iou = float(compute_seg_metrics(pred_mask, gt_mask)["iou"])
+    if pred_iou >= 0.30 or (norm_dist <= 0.16 and np.any(pr_b & gt_b)):
+        verdict = "ALIGNED_SAME_EGG"
+    elif best_cc_iou >= 0.40 and len(plausible_egg_cands) >= 2:
+        verdict = "MULTI_EGG_INSTANCE_DIFF"
+    elif best_cc_iou >= 0.35:
+        verdict = "WRONG_CANDIDATE_PICKED"
+    else:
+        verdict = "HSV_OR_SAM_MISMATCH"
+    return verdict, norm_dist, gt_cc_count, len(plausible_egg_cands), best_cc_iou
+
+def _colorize_cc_map(cc_labels, candidates):
+    rng_palette = [
+        [230, 25, 75], [60, 180, 75], [255, 225, 25], [0, 130, 200],
+        [245, 130, 48], [145, 30, 180], [70, 240, 240], [240, 50, 230],
+    ]
+    vis = np.zeros((*cc_labels.shape, 3), dtype=np.uint8)
+    for idx, c in enumerate(candidates):
+        col = rng_palette[idx % len(rng_palette)]
+        vis[cc_labels == c["label"]] = col
+    # Also render non-kept tiny regions dimly in grey
+    kept_set = {c["label"] for c in candidates}
+    tiny = (cc_labels > 0) & (~np.isin(cc_labels, list(kept_set)))
+    vis[tiny] = [90, 90, 90]
+    return vis
+
+target10_results = []
+print("\\n--- AUDIT OF THE 10 WORST DEV IMAGES + INTENDED-EGG ALIGNMENT VERIFICATION ---")
+print(f"{'Image':<16} | {'Base IoU':>8} | {'ExpA IoU':>8} | {'ExpB IoU':>8} | {'ExpC IoU':>8} | {'SeedP':>6} | {'BestCC_IoU':>10} | {'GT_CC':>5} | {'CentDist':>8} | {'Target Alignment Verdict'}")
+print("-" * 124)
+
+for pref in TARGET_10_PREFIXES:
+    rec = next((r for r in exp_dev_records if r["filename"].startswith(pref + "_")), None)
+    if rec is None:
+        print(f"{pref:<16} | Not found in Dev split")
+        continue
+    fname = rec["filename"]
+    img_rgb = cv2.cvtColor(cv2.imread(summary_map[fname]["image_path"]), cv2.COLOR_BGR2RGB)
+    gt_mask = cv2.imread(summary_map[fname]["mask_path"], cv2.IMREAD_GRAYSCALE)
+    h_i, w_i = img_rgb.shape[:2]
+
+    rc = run_seed_selection_pipeline(img_rgb, mode="exp_c")
+    mc = _compute_arm_metrics(rc["final_mask"], rc["gc_trimap"], gt_mask)
+    verdict, cdist, gt_cc_n, pl_n, best_cc_iou = _verify_sam_target_alignment(rc["final_mask"], rc["candidates"], gt_mask, h_i, w_i)
+
+    print(
+        f"{pref:<16} | {rec['base_iou']:>8.3f} | {rec['exp_a_iou']:>8.3f} | {rec['exp_b_iou']:>8.3f} | "
+        f"{mc['iou']:>8.3f} | {mc['seed_prec']*100:>5.0f}% | {best_cc_iou:>10.3f} | {gt_cc_n:>5} | {cdist:>8.3f} | {verdict}"
+    )
+    target10_results.append({
+        "prefix": pref,
+        "filename": fname,
+        "rec": rec,
+        "img_rgb": img_rgb,
+        "gt_mask": gt_mask,
+        "rc": rc,
+        "mc": mc,
+        "verdict": verdict,
+        "cdist": cdist,
+        "best_cc_iou": best_cc_iou,
+    })
+
+def _plot_10worst_8panel(batch, title_str):
+    fig, axes = plt.subplots(len(batch), 8, figsize=(32, 4.1 * len(batch)))
+    if len(batch) == 1:
+        axes = axes[np.newaxis, :]
+    for r_idx, item in enumerate(batch):
+        pref = item["prefix"]
+        img_rgb = item["img_rgb"]
+        gt_mask = item["gt_mask"]
+        rc = item["rc"]
+        mc = item["mc"]
+        rec = item["rec"]
+
+        cc_vis = _colorize_cc_map(rc["cc_labels"], rc["candidates"])
+        cand_vis = np.zeros_like(img_rgb)
+        cand_vis[rc["clean_hsv"] > 0] = [90, 90, 90]
+        cand_vis[rc["selected_mask"] > 0] = [0, 230, 120]
+        trimap_rgb = _colorize_gc_trimap(rc["gc_trimap"])
+        gc_ov = create_egg_overlay(img_rgb, rc["final_mask"], color=(255, 0, 0))
+        sam_ov = create_egg_overlay(img_rgb, gt_mask, color=(0, 200, 255))
+
+        unc_tag = " [UNCERTAIN]" if rc["is_uncertain"] else ""
+        axes[r_idx, 0].imshow(img_rgb); axes[r_idx, 0].set_title(f"{pref}{unc_tag}\\nBase IoU={rec['base_iou']:.3f}", fontsize=8.5, fontweight="bold"); axes[r_idx, 0].axis("off")
+        axes[r_idx, 1].imshow(rc["clahe_rgb"]); axes[r_idx, 1].set_title("2. CLAHE Enhanced", fontsize=8.5, color="teal", fontweight="bold"); axes[r_idx, 1].axis("off")
+        axes[r_idx, 2].imshow(rc["raw_hsv"], cmap="gray"); axes[r_idx, 2].set_title("3. Original HSV Mask", fontsize=8.5, color="navy", fontweight="bold"); axes[r_idx, 2].axis("off")
+        axes[r_idx, 3].imshow(cc_vis); axes[r_idx, 3].set_title(f"4. Connected Comps\\nN={len(rc['candidates'])}", fontsize=8.5, fontweight="bold"); axes[r_idx, 3].axis("off")
+        axes[r_idx, 4].imshow(cand_vis); axes[r_idx, 4].set_title(f"5. Selected Candidate\\nScore={rc['best_score']:.2f}", fontsize=8.5, color="darkgreen", fontweight="bold"); axes[r_idx, 4].axis("off")
+        axes[r_idx, 5].imshow(trimap_rgb); axes[r_idx, 5].set_title(f"6. 4-Class Seed Map\\nPrec={mc['seed_prec']*100:.0f}% Rec={mc['seed_rec']*100:.0f}%", fontsize=8.5, color="darkorange", fontweight="bold"); axes[r_idx, 5].axis("off")
+        axes[r_idx, 6].imshow(gc_ov); axes[r_idx, 6].set_title(f"7. Exp C GrabCut\\nIoU={mc['iou']:.3f} FP={mc['fp_pct']:.0f}%", fontsize=8.5, color="purple", fontweight="bold"); axes[r_idx, 6].axis("off")
+        axes[r_idx, 7].imshow(sam_ov); axes[r_idx, 7].set_title(f"8. SAM2 Ref ({item['verdict']})\\nDist={item['cdist']:.2f} BestCC={item['best_cc_iou']:.2f}", fontsize=8.5, color="darkcyan", fontweight="bold"); axes[r_idx, 7].axis("off")
+
+    plt.suptitle(title_str, fontsize=14, fontweight="bold")
+    plt.tight_layout()
+    plt.show()
+
+if len(target10_results) >= 1:
+    _plot_10worst_8panel(target10_results[:5], "Section 21.1: Failure Cases #1 to #5 (8-Stage Seed Selection Pipeline vs SAM 2)")
+if len(target10_results) > 5:
+    _plot_10worst_8panel(target10_results[5:10], "Section 21.2: Failure Cases #6 to #10 (8-Stage Seed Selection Pipeline vs SAM 2)")
+
+# Data-Driven Section 6 Final Report Summary (Computed strictly from observed 128-Dev metrics)
+b_sp, c_sp = _avg(exp_metrics["baseline"], "seed_prec"), _avg(exp_metrics["exp_c"], "seed_prec")
+b_iou_m, c_iou_m = _avg(exp_metrics["baseline"], "iou"), _avg(exp_metrics["exp_c"], "iou")
+b_dice_m, c_dice_m = _avg(exp_metrics["baseline"], "dice"), _avg(exp_metrics["exp_c"], "dice")
+b_bf1_m, c_bf1_m = _avg(exp_metrics["baseline"], "bf1"), _avg(exp_metrics["exp_c"], "bf1")
+fixed_10 = [t["prefix"] for t in target10_results if t["mc"]["iou"] - t["rec"]["base_iou"] >= 0.15]
+improved_10 = [t["prefix"] for t in target10_results if t["mc"]["iou"] - t["rec"]["base_iou"] >= 0.03]
+remaining_10 = [t["prefix"] for t in target10_results if t["mc"]["iou"] < 0.50]
+
+print("\\n--- DATA-DRIVEN FINAL REPORT SUMMARY (128 DEV IMAGES) ---")
+print(f"1. Foreground Seed Precision: Baseline={b_sp:.4f} -> Exp C={c_sp:.4f} (Delta={c_sp - b_sp:+.4f}). {'Improved' if c_sp > b_sp else 'Did NOT improve'}.")
+print(f"2. GrabCut Consistency (IoU StdDev): Baseline={base_iou_std:.4f} -> Exp C={expc_iou_std:.4f} ({'More consistent' if expc_iou_std < base_iou_std else 'Similar/Higher variance'}).")
+print(f"3. Mean IoU / Dice / BF1: Baseline=({b_iou_m:.4f}, {b_dice_m:.4f}, {b_bf1_m:.4f}) -> Exp C=({c_iou_m:.4f}, {c_dice_m:.4f}, {c_bf1_m:.4f}) (Delta IoU={c_iou_m - b_iou_m:+.4f}).")
+print(f"4. Named 10 Failures -> Strongly fixed (Delta>=+0.15): {fixed_10} | Improved (Delta>=+0.03): {improved_10} | Remaining (<0.50 IoU): {remaining_10}")
+verdict_overall = "GENUINELY OUTPERFORMS" if (c_iou_m > b_iou_m and c_sp >= b_sp and len(harmed_good) <= 3) else "MIXED / PARTIAL GAIN (INSPECT REMAINING REGRESSIONS)"
+print(f"5. Overall Verdict on 128 Dev Split: {verdict_overall}")
+"""))
+
+    # =========================================================================
+    # SECTION 22: TASK 3 — HELD-OUT EVALUATION ON THE 32 EVAL IMAGES
+    # =========================================================================
+    cells.append(md("""
+---
+## 22. Task 3: Evaluation & Qualitative Analysis on Held-Out Eval Split (32 Images)
+
+Now we run our **HSV (Trial B)**, **LAB (Trial D)**, **`HSV + LAB + GrabCut` (Trial G)**, **`HSV + Canny + GrabCut` (Trial H)**, **`CLAHE -> HSV -> GrabCut` Baseline (Trial I)**, and **`Exp C` (`CLAHE -> HSV -> CC -> Validation -> Seed Refinement -> GrabCut`)** once on the **32 strictly held-out Evaluation (`eval`) images**, treating Task 1 **SAM 2** masks as Ground Truth.
 
 This measures true zero-leakage generalization and highlights the exact qualitative failure modes for the Task 3 report.
 """))
@@ -2817,8 +3591,8 @@ EVAL_OVERLAYS_DIR = os.path.join(EVAL_DIR, "overlays")
 os.makedirs(EVAL_MASKS_DIR, exist_ok=True)
 os.makedirs(EVAL_OVERLAYS_DIR, exist_ok=True)
 
-eval_hsv_m, eval_lab_m, eval_fin_m, eval_hc_m, eval_chg_m = [], [], [], [], []
-eval_t_b, eval_t_d, eval_t_g, eval_t_h, eval_t_i, eval_t_sam2 = [], [], [], [], [], []
+eval_hsv_m, eval_lab_m, eval_fin_m, eval_hc_m, eval_chg_m, eval_expc_m = [], [], [], [], [], []
+eval_t_b, eval_t_d, eval_t_g, eval_t_h, eval_t_i, eval_t_c, eval_t_sam2 = [], [], [], [], [], [], []
 eval_records = []
 
 for item in tqdm(eval_items, desc="Task 3 Eval Split (32 Held-Out Images)"):
@@ -2844,24 +3618,27 @@ for item in tqdm(eval_items, desc="Task 3 Eval Split (32 Held-Out Images)"):
     t0 = time.perf_counter(); p_fin = segment_egg_hsv_lab_grabcut(img_rgb, smooth_boundary=True); eval_t_g.append((time.perf_counter() - t0) * 1000.0)
     t0 = time.perf_counter(); p_hc, _, _, _ = segment_egg_hsv_canny_grabcut(img_rgb); eval_t_h.append((time.perf_counter() - t0) * 1000.0)
     t0 = time.perf_counter(); p_chg, _, _, _ = segment_egg_clahe_hsv_grabcut(img_rgb); eval_t_i.append((time.perf_counter() - t0) * 1000.0)
+    t0 = time.perf_counter(); p_expc = run_seed_selection_pipeline(img_rgb, mode="exp_c")["final_mask"]; eval_t_c.append((time.perf_counter() - t0) * 1000.0)
 
     mh = compute_seg_metrics(p_hsv, gt_mask); mh["bf1"] = compute_boundary_f1(p_hsv, gt_mask, tol=3); mh["area_ratio"] = float(np.sum(p_hsv > 0)) / gt_area
     ml = compute_seg_metrics(p_lab, gt_mask); ml["bf1"] = compute_boundary_f1(p_lab, gt_mask, tol=3); ml["area_ratio"] = float(np.sum(p_lab > 0)) / gt_area
     mf = compute_seg_metrics(p_fin, gt_mask); mf["bf1"] = compute_boundary_f1(p_fin, gt_mask, tol=3); mf["area_ratio"] = float(np.sum(p_fin > 0)) / gt_area
     mhc = compute_seg_metrics(p_hc, gt_mask); mhc["bf1"] = compute_boundary_f1(p_hc, gt_mask, tol=3); mhc["area_ratio"] = float(np.sum(p_hc > 0)) / gt_area
     mchg = compute_seg_metrics(p_chg, gt_mask); mchg["bf1"] = compute_boundary_f1(p_chg, gt_mask, tol=3); mchg["area_ratio"] = float(np.sum(p_chg > 0)) / gt_area
+    mexpc = compute_seg_metrics(p_expc, gt_mask); mexpc["bf1"] = compute_boundary_f1(p_expc, gt_mask, tol=3); mexpc["area_ratio"] = float(np.sum(p_expc > 0)) / gt_area
 
     eval_hsv_m.append(mh)
     eval_lab_m.append(ml)
     eval_fin_m.append(mf)
     eval_hc_m.append(mhc)
     eval_chg_m.append(mchg)
+    eval_expc_m.append(mexpc)
 
     stem = os.path.splitext(fname)[0]
     m_path = os.path.join(EVAL_MASKS_DIR, f"{stem}_eval_final_mask.png")
     o_path = os.path.join(EVAL_OVERLAYS_DIR, f"{stem}_eval_final_overlay.jpg")
-    cv2.imwrite(m_path, p_chg)
-    cv2.imwrite(o_path, cv2.cvtColor(create_egg_overlay(img_rgb, p_chg, color=(255, 0, 0)), cv2.COLOR_RGB2BGR))
+    cv2.imwrite(m_path, p_expc)
+    cv2.imwrite(o_path, cv2.cvtColor(create_egg_overlay(img_rgb, p_expc, color=(255, 0, 0)), cv2.COLOR_RGB2BGR))
 
     eval_records.append({
         "filename": fname,
@@ -2871,12 +3648,13 @@ for item in tqdm(eval_items, desc="Task 3 Eval Split (32 Held-Out Images)"):
         "hsv_lab_gc_iou": round(mf["iou"], 4),
         "hsv_canny_gc_iou": round(mhc["iou"], 4),
         "clahe_hsv_gc_iou": round(mchg["iou"], 4),
-        "final_iou": round(mchg["iou"], 4),
-        "final_dice": round(mchg["dice"], 4),
-        "final_precision": round(mchg["precision"], 4),
-        "final_recall": round(mchg["recall"], 4),
-        "final_bf1": round(mchg["bf1"], 4),
-        "area_ratio_vs_sam2": round(mchg["area_ratio"], 4),
+        "exp_c_seed_refined_iou": round(mexpc["iou"], 4),
+        "final_iou": round(mexpc["iou"], 4),
+        "final_dice": round(mexpc["dice"], 4),
+        "final_precision": round(mexpc["precision"], 4),
+        "final_recall": round(mexpc["recall"], 4),
+        "final_bf1": round(mexpc["bf1"], 4),
+        "area_ratio_vs_sam2": round(mexpc["area_ratio"], 4),
         "mask_path": m_path,
         "overlay_path": o_path,
     })
@@ -2892,14 +3670,15 @@ def _ag85(lst):
 
 sam2_lat = f"{np.mean(eval_t_sam2):.1f} ms" if eval_t_sam2 else "--"
 print("\\n--- TASK 3 QUANTITATIVE COMPARISON vs. SAM 2 (32 HELD-OUT EVAL IMAGES) ---")
-print(f"{'Model':<42} | {'IoU':>6} | {'Dice':>6} | {'Prec':>6} | {'Rec':>6} | {'BF1':>6} | {'IoU>=0.85':>9} | {'Area/SAM2':>9} | {'Time/Img':>9}")
-print("-" * 123)
-print(f"{'SAM 2 (sam2.1_hiera_large.pt - GT Ref)':<42} | {1.0000:>6.4f} | {1.0000:>6.4f} | {1.0000:>6.4f} | {1.0000:>6.4f} | {1.0000:>6.4f} | {'100.0%':>9} | {1.000:>9.3f} | {sam2_lat:>9}")
-print(f"{'HSV Refined (Trial B)':<42} | {_avg(eval_hsv_m, 'iou'):>6.4f} | {_avg(eval_hsv_m, 'dice'):>6.4f} | {_avg(eval_hsv_m, 'precision'):>6.4f} | {_avg(eval_hsv_m, 'recall'):>6.4f} | {_avg(eval_hsv_m, 'bf1'):>6.4f} | {_ag85(eval_hsv_m):>8.1f}% | {_avg(eval_hsv_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_b):>6.1f} ms")
-print(f"{'CIE LAB Refined (Trial D)':<42} | {_avg(eval_lab_m, 'iou'):>6.4f} | {_avg(eval_lab_m, 'dice'):>6.4f} | {_avg(eval_lab_m, 'precision'):>6.4f} | {_avg(eval_lab_m, 'recall'):>6.4f} | {_avg(eval_lab_m, 'bf1'):>6.4f} | {_ag85(eval_lab_m):>8.1f}% | {_avg(eval_lab_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_d):>6.1f} ms")
-print(f"{'HSV + LAB + GrabCut + Smooth (Trial G)':<42} | {_avg(eval_fin_m, 'iou'):>6.4f} | {_avg(eval_fin_m, 'dice'):>6.4f} | {_avg(eval_fin_m, 'precision'):>6.4f} | {_avg(eval_fin_m, 'recall'):>6.4f} | {_avg(eval_fin_m, 'bf1'):>6.4f} | {_ag85(eval_fin_m):>8.1f}% | {_avg(eval_fin_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_g):>6.1f} ms")
-print(f"{'HSV + Canny Edges + GrabCut (Trial H)':<42} | {_avg(eval_hc_m, 'iou'):>6.4f} | {_avg(eval_hc_m, 'dice'):>6.4f} | {_avg(eval_hc_m, 'precision'):>6.4f} | {_avg(eval_hc_m, 'recall'):>6.4f} | {_avg(eval_hc_m, 'bf1'):>6.4f} | {_ag85(eval_hc_m):>8.1f}% | {_avg(eval_hc_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_h):>6.1f} ms")
-print(f"{'CLAHE -> HSV -> GrabCut (Trial I)':<42} | {_avg(eval_chg_m, 'iou'):>6.4f} | {_avg(eval_chg_m, 'dice'):>6.4f} | {_avg(eval_chg_m, 'precision'):>6.4f} | {_avg(eval_chg_m, 'recall'):>6.4f} | {_avg(eval_chg_m, 'bf1'):>6.4f} | {_ag85(eval_chg_m):>8.1f}% | {_avg(eval_chg_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_i):>6.1f} ms")
+print(f"{'Model':<44} | {'IoU':>6} | {'Dice':>6} | {'Prec':>6} | {'Rec':>6} | {'BF1':>6} | {'IoU>=0.85':>9} | {'Area/SAM2':>9} | {'Time/Img':>9}")
+print("-" * 125)
+print(f"{'SAM 2 (sam2.1_hiera_large.pt - GT Ref)':<44} | {1.0000:>6.4f} | {1.0000:>6.4f} | {1.0000:>6.4f} | {1.0000:>6.4f} | {1.0000:>6.4f} | {'100.0%':>9} | {1.000:>9.3f} | {sam2_lat:>9}")
+print(f"{'HSV Refined (Trial B)':<44} | {_avg(eval_hsv_m, 'iou'):>6.4f} | {_avg(eval_hsv_m, 'dice'):>6.4f} | {_avg(eval_hsv_m, 'precision'):>6.4f} | {_avg(eval_hsv_m, 'recall'):>6.4f} | {_avg(eval_hsv_m, 'bf1'):>6.4f} | {_ag85(eval_hsv_m):>8.1f}% | {_avg(eval_hsv_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_b):>6.1f} ms")
+print(f"{'CIE LAB Refined (Trial D)':<44} | {_avg(eval_lab_m, 'iou'):>6.4f} | {_avg(eval_lab_m, 'dice'):>6.4f} | {_avg(eval_lab_m, 'precision'):>6.4f} | {_avg(eval_lab_m, 'recall'):>6.4f} | {_avg(eval_lab_m, 'bf1'):>6.4f} | {_ag85(eval_lab_m):>8.1f}% | {_avg(eval_lab_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_d):>6.1f} ms")
+print(f"{'HSV + LAB + GrabCut + Smooth (Trial G)':<44} | {_avg(eval_fin_m, 'iou'):>6.4f} | {_avg(eval_fin_m, 'dice'):>6.4f} | {_avg(eval_fin_m, 'precision'):>6.4f} | {_avg(eval_fin_m, 'recall'):>6.4f} | {_avg(eval_fin_m, 'bf1'):>6.4f} | {_ag85(eval_fin_m):>8.1f}% | {_avg(eval_fin_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_g):>6.1f} ms")
+print(f"{'HSV + Canny Edges + GrabCut (Trial H)':<44} | {_avg(eval_hc_m, 'iou'):>6.4f} | {_avg(eval_hc_m, 'dice'):>6.4f} | {_avg(eval_hc_m, 'precision'):>6.4f} | {_avg(eval_hc_m, 'recall'):>6.4f} | {_avg(eval_hc_m, 'bf1'):>6.4f} | {_ag85(eval_hc_m):>8.1f}% | {_avg(eval_hc_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_h):>6.1f} ms")
+print(f"{'CLAHE -> HSV -> GrabCut (Trial I Base)':<44} | {_avg(eval_chg_m, 'iou'):>6.4f} | {_avg(eval_chg_m, 'dice'):>6.4f} | {_avg(eval_chg_m, 'precision'):>6.4f} | {_avg(eval_chg_m, 'recall'):>6.4f} | {_avg(eval_chg_m, 'bf1'):>6.4f} | {_ag85(eval_chg_m):>8.1f}% | {_avg(eval_chg_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_i):>6.1f} ms")
+print(f"{'Exp C: Seed-Refined CLAHE->HSV->CC->GrabCut':<44} | {_avg(eval_expc_m, 'iou'):>6.4f} | {_avg(eval_expc_m, 'dice'):>6.4f} | {_avg(eval_expc_m, 'precision'):>6.4f} | {_avg(eval_expc_m, 'recall'):>6.4f} | {_avg(eval_expc_m, 'bf1'):>6.4f} | {_ag85(eval_expc_m):>8.1f}% | {_avg(eval_expc_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_c):>6.1f} ms")
 
 # Qualitative Visual Comparison vs. SAM 2 Across Classical Pipelines (Best, Median, Challenging Eval)
 sorted_eval = sorted(eval_records, key=lambda r: r["final_iou"], reverse=True)
@@ -2914,8 +3693,8 @@ for r_idx, (rec, tag) in enumerate(zip(eval_picks, eval_tags)):
     p_b, _ = segment_egg_hsv_refined(img_rgb)
     p_d, _ = segment_egg_lab_refined(img_rgb)
     p_g = segment_egg_hsv_lab_grabcut(img_rgb, smooth_boundary=True)
-    p_h, _, _, _ = segment_egg_hsv_canny_grabcut(img_rgb)
-    p_i = cv2.imread(rec["mask_path"], cv2.IMREAD_GRAYSCALE)
+    p_i, _, _, _ = segment_egg_clahe_hsv_grabcut(img_rgb)
+    p_c = cv2.imread(rec["mask_path"], cv2.IMREAD_GRAYSCALE)
     short_f = fname.split("_jpg")[0]
 
     panels = [
@@ -2924,15 +3703,15 @@ for r_idx, (rec, tag) in enumerate(zip(eval_picks, eval_tags)):
         (create_egg_overlay(img_rgb, p_b, color=(255, 0, 0)), f"HSV (Trial B)\\nIoU={rec['hsv_iou']:.3f}", "navy"),
         (create_egg_overlay(img_rgb, p_d, color=(255, 0, 0)), f"LAB (Trial D)\\nIoU={rec['lab_iou']:.3f}", "green"),
         (create_egg_overlay(img_rgb, p_g, color=(255, 0, 0)), f"HSV+LAB+GC (G)\\nIoU={rec['hsv_lab_gc_iou']:.3f}", "teal"),
-        (create_egg_overlay(img_rgb, p_h, color=(255, 0, 0)), f"HSV+Canny+GC (H)\\nIoU={rec['hsv_canny_gc_iou']:.3f}", "brown"),
-        (create_egg_overlay(img_rgb, p_i, color=(255, 0, 0)), f"CLAHE->HSV->GC (I)\\nIoU={rec['clahe_hsv_gc_iou']:.3f}", "purple"),
+        (create_egg_overlay(img_rgb, p_i, color=(255, 0, 0)), f"Base C+HSV+GC (I)\\nIoU={rec['clahe_hsv_gc_iou']:.3f}", "brown"),
+        (create_egg_overlay(img_rgb, p_c, color=(255, 0, 0)), f"Exp C Seed-Ref\\nIoU={rec['exp_c_seed_refined_iou']:.3f}", "purple"),
     ]
     for c_idx, (im_vis, title, col) in enumerate(panels):
         axes[r_idx, c_idx].imshow(im_vis)
         axes[r_idx, c_idx].set_title(title, fontsize=9, color=col, fontweight="bold")
         axes[r_idx, c_idx].axis("off")
 
-plt.suptitle("Task 3 Side-by-Side Comparison: SAM 2 vs. All Classical Pipelines (32 Held-Out Eval Split)", fontsize=14, fontweight="bold")
+plt.suptitle("Task 3 Side-by-Side Comparison: SAM 2 vs. Classical Pipelines (32 Held-Out Eval Split)", fontsize=14, fontweight="bold")
 plt.tight_layout()
 plt.show()
 
@@ -2949,7 +3728,7 @@ for r_idx, rec in enumerate(worst_eval):
 
     axes[r_idx, 0].imshow(img_rgb); axes[r_idx, 0].set_title(f"Eval Failure #{r_idx+1}: {short_f}", fontsize=9.5, fontweight="bold"); axes[r_idx, 0].axis("off")
     axes[r_idx, 1].imshow(gt_mask, cmap="gray"); axes[r_idx, 1].set_title("SAM 2 Ground Truth", fontsize=9.5, fontweight="bold"); axes[r_idx, 1].axis("off")
-    axes[r_idx, 2].imshow(fin_mask, cmap="gray"); axes[r_idx, 2].set_title(f"CLAHE->HSV->GC (IoU={rec['final_iou']:.3f} | Dice={rec['final_dice']:.3f})", fontsize=9.5, color="navy", fontweight="bold"); axes[r_idx, 2].axis("off")
+    axes[r_idx, 2].imshow(fin_mask, cmap="gray"); axes[r_idx, 2].set_title(f"Exp C (IoU={rec['final_iou']:.3f} | Dice={rec['final_dice']:.3f})", fontsize=9.5, color="navy", fontweight="bold"); axes[r_idx, 2].axis("off")
     axes[r_idx, 3].imshow(err_map); axes[r_idx, 3].set_title(f"Boundary Error (BF1={rec['final_bf1']:.3f})\\nGreen=TP Red=FP Blue=FN", fontsize=9.5, color="darkred", fontweight="bold"); axes[r_idx, 3].axis("off")
 
 plt.suptitle("Task 3 Qualitative Error Analysis: Worst 4 Cases on Held-Out Eval Split", fontsize=14, fontweight="bold")
@@ -2958,10 +3737,10 @@ plt.show()
 """))
 
     # =========================================================================
-    # SECTION 22 & 23: TASK 4 PREVIEW & SUMMARY
+    # SECTION 23 & 24: TASK 4 PREVIEW & SUMMARY
     # =========================================================================
     cells.append(md("""
-### 22. Task 4: Video Tracking Architecture Preview
+### 23. Task 4: Video Tracking Architecture Preview
 For Task 4, the assigned YouTube video (`https://www.youtube.com/watch?v=Y4JyV94y2_A`) showcases spinning raw and boiled eggs.
 SAM 2 natively includes `SAM2VideoPredictor` with temporal memory attention to propagate masks across spinning video frames.
 """))
@@ -2973,13 +3752,13 @@ print("Task 4 ready to track individual eggs across the spinning video sequence!
 """))
 
     cells.append(md("""
-### 23. Summary & Assignment Roadmap
+### 24. Summary & Assignment Roadmap
 1. **Task 1 Completed**: Ground truth binary masks generated across all 160 images with SAM 2 (`sam2.1_hiera_large.pt`) + comparative study with Grounded-SAM 2 & Live SAM 3.
 2. **Leakage-Free 80:20 Split**: Clustered near-duplicate and same-scene images via dihedral dHash + `8×8×8` RGB histograms into `141` independent groups (`128` Dev / `32` Eval).
-3. **Task 2 Completed (`HSV + LAB` & Edge-Guided Boundary Refinement)**:
+3. **Task 2 Completed (`HSV + LAB`, Boundary Refinement & Foreground Seed Selection)**:
    - Kept **HSV** and **CIE LAB** as the two core approaches (archiving Random Walker variants to `archive/random_walker_experiments.py`).
-   - Diagnosed boundary failure modes (`FP` bleed vs. `FN` shaded rims) using Boundary F1 (3px) and Sobel lightness gradients.
-   - Evaluated **HSV + LAB + GrabCut** (`Trial G`), **HSV + Canny + GrabCut** (`Trial H`), and **CLAHE $\\to$ HSV $\\to$ GrabCut** (`Trial I`), followed by a forensic **10-Worst Dev Image Failure Analysis** (Section 20) without altering the algorithm.
+   - Diagnosed boundary failure modes (`FP` bleed vs. `FN` shaded rims) and audited the 10 worst Dev failures (Section 20).
+   - Ran a 4-arm controlled ablation in Section 21 (**Baseline `CLAHE -> HSV -> GrabCut`**, **Exp A `+ Connected Components`**, **Exp B `+ Candidate Validation`**, **Exp C `+ Morphological Foreground Seed Refinement`**) with SAM 2 alignment verification.
 4. **Task 3 Completed**: Quantitative & qualitative evaluation on the `32` held-out Eval images against SAM 2 Ground Truth.
 5. **Task 4 Next**: Run multi-egg tracking on the spinning egg YouTube video.
 """))

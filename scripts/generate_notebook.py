@@ -2796,26 +2796,26 @@ _plot_worst_batch(failure_diagnostics[5:10], "Section 20B: 10 Worst Dev Failures
 """))
 
     # =========================================================================
-    # SECTION 21: IMPROVING FOREGROUND SEED SELECTION IN CLAHE -> HSV -> GRABCUT
+    # SECTION 21: HSV -> CONNECTED COMPONENTS -> VALIDATION -> SEED REF -> GRABCUT
     # =========================================================================
     cells.append(md("""
 ---
-## 21. Experiment: Improving Foreground Seed Selection (`CLAHE` $\\to$ `HSV` $\\to$ `Connected Components` $\\to$ `Candidate Validation` $\\to$ `Foreground Seed Refinement` $\\to$ `GrabCut`)
+## 21. Experiment: Improving Foreground Seed Selection (`HSV` $\\to$ `Connected Components` $\\to$ `Candidate Validation` $\\to$ `Foreground Seed Refinement` $\\to$ `GrabCut`)
 
-To directly address the **Decoy Contour / Seed Hijack** failures found in Section 20 **without altering the original `CLAHE -> HSV -> GrabCut` baseline**, we build a separate configurable pipeline and run a controlled 4-arm ablation on the exact same **128 Development images** against independent **SAM 2** reference masks:
+To test whether removing **CLAHE** and adding multi-cue **Connected Components + Candidate Validation + Foreground Seed Refinement** eliminates **Decoy Contour / Seed Hijack** failures **without altering earlier Sections 13–20**, we evaluate this 5-stage pipeline (**no CLAHE**) on the exact same **128 Development images** against independent **SAM 2** reference masks:
 
 | Experiment | Pipeline |
 |---|---|
-| **Baseline** | `CLAHE -> HSV -> GrabCut` *(original `segment_egg_clahe_hsv_grabcut`, unchanged)* |
-| **Experiment A** | `Baseline + Connected Components` *(`cv2.connectedComponentsWithStats`, preserving multiple plausible regions)* |
+| **Baseline** | `HSV -> GrabCut` *(single-contour `segment_egg_hsv_refined` + basic erosion trimap + GrabCut on original colour image, **no CLAHE**)* |
+| **Experiment A** | `Baseline + Connected Components` *(`cv2.connectedComponentsWithStats`, preserving multiple plausible HSV regions)* |
 | **Experiment B** | `Experiment A + Candidate Validation` *(configurable Area + Ellipse Fitting + HSV/LAB Colour Consistency + Spatial/Surround Contrast + Uncertain Flagging)* |
-| **Experiment C** | `Experiment B + Foreground Seed Refinement` *(safer morphological erosion core `GC_FGD`, remaining candidate `GC_PR_FGD`, outside halo `GC_PR_BGD`, far exterior `GC_BGD`, GrabCut on **original colour image**)* |
+| **Experiment C** | `Experiment B + Foreground Seed Refinement` *(safer eroded interior `GC_FGD`, remaining candidate `GC_PR_FGD`, outer halo `GC_PR_BGD`, far exterior `GC_BGD`, GrabCut on original colour image)* |
 """))
 
     cells.append(code("""
 # ============================================================================
-# SECTION 21A: MODULAR CONFIGURABLE PIPELINE FOR EXPERIMENTS A, B, AND C
-# (Baseline `segment_egg_clahe_hsv_grabcut` remains 100% unchanged; zero GT leakage)
+# SECTION 21A: HSV -> CC -> CANDIDATE VALIDATION -> SEED REFINEMENT -> GRABCUT
+# (Strictly 5 stages on original RGB/HSV — ZERO CLAHE preprocessing)
 # ============================================================================
 import os, csv, time, cv2, numpy as np, matplotlib.pyplot as plt
 try:
@@ -2825,16 +2825,14 @@ except Exception:
         return x
 
 SEED_EXP_CFG = {
-    # Stage 1: CLAHE + HSV Mask Extraction (matches Baseline color ranges)
-    "clahe_clip_limit": 2.0,
-    "clahe_tile_grid": (8, 8),
+    # Stage 1: HSV Thresholding (Original RGB -> HSV, no CLAHE)
     "hsv_open_k": 5,
     "hsv_close_k": 7,            # Gentler close before CC so eggs stay distinct from adjacent walls/trays
-    # Stage 2A: Connected Components Filtering
+    # Stage 2: Connected Components Filtering
     "cc_min_area_frac": 0.004,
     "cc_max_area_frac": 0.85,
     "cc_min_area_px": 400,
-    # Stage 2B: Multi-Cue Candidate Validation (No single hard-coded egg size/shape rule)
+    # Stage 3: Multi-Cue Candidate Validation (No single hard-coded egg size/shape rule)
     "area_soft_min_frac": 0.020,
     "area_soft_max_frac": 0.72,
     "ar_ideal": 1.35,            # Egg aspect center (gentle bell across [1.0, 2.8+])
@@ -2863,23 +2861,23 @@ SEED_EXP_CFG = {
     "fragment_dist_frac": 0.14,
     "fragment_color_de_max": 24.0,
     "max_combined_ar": 2.8,
-    # Stage 2C: Foreground Seed Refinement
+    # Stage 4: Foreground Seed Refinement
     "fg_erode_frac": 0.18,       # Adaptive erosion radius relative to equiv minor radius
     "fg_erode_min_r": 5,
     "fg_erode_max_r": 16,
     "rim_exclude_px": 3,         # Boundary pixels are NEVER marked GC_FGD
     "dist_fg_fallback_frac": 0.55,
     "halo_dilate_k": 25,
+    # Stage 5: GrabCut Refinement
     "grabcut_iters": 5,
     "post_close_k": 5,
 }
 
 
-def extract_clahe_hsv_raw_mask(image_rgb, cfg=None):
-    \"\"\"Compute CLAHE image and raw HSV binary mask (before component selection).\"\"\"
+def extract_hsv_raw_mask(image_rgb, cfg=None):
+    \"\"\"Stage 1: Direct HSV binary mask from original RGB image (NO CLAHE).\"\"\"
     c = SEED_EXP_CFG if cfg is None else cfg
-    clahe_rgb = apply_clahe_rgb(image_rgb, clip_limit=c["clahe_clip_limit"], tile_grid=c["clahe_tile_grid"])
-    blurred = cv2.GaussianBlur(clahe_rgb, (5, 5), 0)
+    blurred = cv2.GaussianBlur(image_rgb, (5, 5), 0)
     hsv = cv2.cvtColor(blurred, cv2.COLOR_RGB2HSV)
 
     m_neu = cv2.inRange(hsv, np.array([0, 0, 115], dtype=np.uint8), np.array([179, 65, 255], dtype=np.uint8))
@@ -2891,7 +2889,27 @@ def extract_clahe_hsv_raw_mask(image_rgb, cfg=None):
     kc = c["hsv_close_k"]
     clean = cv2.morphologyEx(raw_hsv, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ko, ko)))
     clean = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kc, kc)))
-    return clahe_rgb, raw_hsv, clean
+    return raw_hsv, clean
+
+
+def build_baseline_hsv_grabcut_mask(hsv_mask):
+    \"\"\"Unrefined baseline 4-zone trimap (used for Baseline, Exp A, and Exp B).\"\"\"
+    h_img, w_img = hsv_mask.shape
+    gc_mask = np.full((h_img, w_img), cv2.GC_BGD, dtype=np.uint8)
+    halo = cv2.dilate(hsv_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)))
+    inner_eroded = cv2.erode(hsv_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    rim_band = cv2.bitwise_and(hsv_mask, cv2.bitwise_not(inner_eroded))
+
+    gc_mask[halo > 0] = cv2.GC_PR_BGD
+    gc_mask[hsv_mask > 0] = cv2.GC_PR_FGD
+    gc_mask[rim_band > 0] = cv2.GC_PR_BGD
+
+    fg_core = cv2.erode(hsv_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13)))
+    if np.sum(fg_core > 0) < 200 and np.sum(hsv_mask > 0) > 0:
+        dist = cv2.distanceTransform((hsv_mask > 0).astype(np.uint8), cv2.DIST_L2, 5)
+        fg_core = (dist >= 0.45 * float(dist.max())).astype(np.uint8) * 255
+    gc_mask[fg_core > 0] = cv2.GC_FGD
+    return gc_mask
 
 
 def extract_connected_candidates(clean_hsv_mask, cfg=None):
@@ -3209,24 +3227,41 @@ def run_grabcut_with_original_rgb(image_rgb, gc_init_mask, seed_support_mask, cf
 
 def run_seed_selection_pipeline(image_rgb, mode="exp_c", cfg=None):
     \"\"\"
-    Unified runner for Experiments A, B, and C (while Baseline stays in segment_egg_clahe_hsv_grabcut).
-      - exp_a: CLAHE -> HSV -> Connected Components (preserve plausible CCs) -> Baseline Trimap -> GrabCut(Orig)
+    Unified runner for HSV-only Seed Selection ablation (NO CLAHE):
+      - baseline_hsv_gc: HSV (single contour) -> Baseline Trimap -> GrabCut(Orig)
+      - exp_a: HSV -> Connected Components (preserve plausible CCs) -> Baseline Trimap -> GrabCut(Orig)
       - exp_b: Exp A + Candidate Validation -> Baseline Trimap -> GrabCut(Orig)
-      - exp_c: Exp B + Morphological Seed Refinement (4-class) -> GrabCut(Orig)
+      - exp_c: Exp B + Morphological Foreground Seed Refinement (4-class) -> GrabCut(Orig)
     \"\"\"
     c = SEED_EXP_CFG if cfg is None else cfg
-    clahe_rgb, raw_hsv, clean_hsv = extract_clahe_hsv_raw_mask(image_rgb, cfg=c)
+    if mode == "baseline":
+        hsv_single, _ = segment_egg_hsv_refined(image_rgb)
+        gc_init = build_baseline_hsv_grabcut_mask(hsv_single)
+        gc_vis = gc_init.copy()
+        final_mask = run_grabcut_with_original_rgb(image_rgb, gc_init, hsv_single, cfg=c)
+        return {
+            "final_mask": final_mask,
+            "raw_hsv": hsv_single,
+            "clean_hsv": hsv_single,
+            "cc_labels": (hsv_single > 0).astype(np.int32),
+            "selected_mask": hsv_single,
+            "gc_trimap": gc_vis,
+            "candidates": [],
+            "is_uncertain": False,
+            "best_score": 1.0,
+        }
+
+    raw_hsv, clean_hsv = extract_hsv_raw_mask(image_rgb, cfg=c)
     num_cc, cc_labels, cc_union, candidates = extract_connected_candidates(clean_hsv, cfg=c)
 
     if mode == "exp_a":
         if np.sum(cc_union > 0) == 0:
             cc_union = clean_hsv.copy()
-        gc_init = build_clahe_hsv_grabcut_mask(cc_union)
+        gc_init = build_baseline_hsv_grabcut_mask(cc_union)
         gc_vis = gc_init.copy()
         final_mask = run_grabcut_with_original_rgb(image_rgb, gc_init, cc_union, cfg=c)
         return {
             "final_mask": final_mask,
-            "clahe_rgb": clahe_rgb,
             "raw_hsv": raw_hsv,
             "clean_hsv": clean_hsv,
             "cc_labels": cc_labels,
@@ -3239,7 +3274,7 @@ def run_seed_selection_pipeline(image_rgb, mode="exp_c", cfg=None):
 
     scored_cands, selected_mask, is_uncertain, best_score = validate_egg_candidates(image_rgb, candidates, cfg=c)
     if mode == "exp_b":
-        gc_init = build_clahe_hsv_grabcut_mask(selected_mask)
+        gc_init = build_baseline_hsv_grabcut_mask(selected_mask)
         gc_vis = gc_init.copy()
         final_mask = run_grabcut_with_original_rgb(image_rgb, gc_init, selected_mask, cfg=c)
     elif mode == "exp_c":
@@ -3251,7 +3286,6 @@ def run_seed_selection_pipeline(image_rgb, mode="exp_c", cfg=None):
 
     return {
         "final_mask": final_mask,
-        "clahe_rgb": clahe_rgb,
         "raw_hsv": raw_hsv,
         "clean_hsv": clean_hsv,
         "cc_labels": cc_labels,
@@ -3262,7 +3296,7 @@ def run_seed_selection_pipeline(image_rgb, mode="exp_c", cfg=None):
         "best_score": best_score,
     }
 
-print("Experiments A, B, and C (Connected Components + Validation + Seed Refinement) ready!")
+print("Experiments Baseline/A/B/C (HSV -> CC -> Validation -> Seed Refinement -> GrabCut, NO CLAHE) ready!")
 """))
 
     cells.append(code("""
@@ -3300,23 +3334,28 @@ def _compute_arm_metrics(pred_mask, gc_trimap, gt_mask):
 
 exp_names = ["baseline", "exp_a", "exp_b", "exp_c"]
 exp_labels = {
-    "baseline": "Baseline: CLAHE -> HSV -> GrabCut",
-    "exp_a": "Exp A: Baseline + Connected Components",
-    "exp_b": "Exp B: Exp A + Candidate Validation",
-    "exp_c": "Exp C: Exp B + Seed Refinement",
+    "baseline": "Baseline: HSV -> GrabCut (No CLAHE)",
+    "exp_a": "Exp A: HSV + Connected Components -> GC",
+    "exp_b": "Exp B: Exp A + Candidate Validation -> GC",
+    "exp_c": "Exp C: Exp B + Seed Refinement -> GC",
 }
 exp_metrics = {k: [] for k in exp_names}
+prior_clahe_ref_metrics = []
 exp_dev_records = []
 
-for item in tqdm(dev_items, desc="Evaluating 4 Seed-Selection Experiments (128 Dev Images)"):
+for item in tqdm(dev_items, desc="Evaluating HSV Seed-Selection Experiments (128 Dev Images)"):
     fname = item["filename"]
     img_rgb = cv2.cvtColor(cv2.imread(item["image_path"]), cv2.COLOR_BGR2RGB)
     gt_mask = cv2.imread(item["gt_mask_path"], cv2.IMREAD_GRAYSCALE)
 
-    # 1. Baseline (unchanged)
-    b_pred, _, _, b_trimap = segment_egg_clahe_hsv_grabcut(img_rgb)
-    mb = _compute_arm_metrics(b_pred, b_trimap, gt_mask)
+    # 1. Baseline: HSV -> GrabCut (No CLAHE)
+    rb0 = run_seed_selection_pipeline(img_rgb, mode="baseline")
+    mb = _compute_arm_metrics(rb0["final_mask"], rb0["gc_trimap"], gt_mask)
     exp_metrics["baseline"].append(mb)
+
+    # Prior Section 19 reference (unchanged CLAHE -> HSV -> GrabCut)
+    p_ci, _, _, t_ci = segment_egg_clahe_hsv_grabcut(img_rgb)
+    prior_clahe_ref_metrics.append(_compute_arm_metrics(p_ci, t_ci, gt_mask))
 
     # 2. Experiment A
     ra = run_seed_selection_pipeline(img_rgb, mode="exp_a")
@@ -3364,14 +3403,14 @@ with open(exp_csv, "w", newline="") as f:
     writer.writeheader()
     writer.writerows(exp_dev_records)
 
-print("\\n--- CONTROLLED COMPARISON ON 128 DEV IMAGES (ALL THRESHOLDS FIXED, SAM 2 AS INDEPENDENT REF) ---")
-print(f"{'Experiment':<40} | {'SeedPrec':>8} | {'SeedRec':>8} | {'IoU':>7} | {'Dice':>7} | {'BF1':>7} | {'FP%':>7} | {'FN%':>7} | {'IoU>=0.85':>9}")
-print("-" * 121)
+print("\\n--- CONTROLLED COMPARISON ON 128 DEV IMAGES (HSV -> CC -> VALIDATION -> SEED REF -> GRABCUT) ---")
+print(f"{'Experiment':<42} | {'SeedPrec':>8} | {'SeedRec':>8} | {'IoU':>7} | {'Dice':>7} | {'BF1':>7} | {'FP%':>7} | {'FN%':>7} | {'IoU>=0.85':>9}")
+print("-" * 123)
 for k in exp_names:
     ms = exp_metrics[k]
     ag85 = 100.0 * float(np.mean([1.0 if x["iou"] >= 0.85 else 0.0 for x in ms]))
     print(
-        f"{exp_labels[k]:<40} | "
+        f"{exp_labels[k]:<42} | "
         f"{_avg(ms, 'seed_prec'):>8.4f} | "
         f"{_avg(ms, 'seed_rec'):>8.4f} | "
         f"{_avg(ms, 'iou'):>7.4f} | "
@@ -3381,6 +3420,19 @@ for k in exp_names:
         f"{_avg(ms, 'fn_pct'):>6.1f}% | "
         f"{ag85:>8.1f}%"
     )
+ag85_ci = 100.0 * float(np.mean([1.0 if x["iou"] >= 0.85 else 0.0 for x in prior_clahe_ref_metrics]))
+print("-" * 123)
+print(
+    f"{'Prior Sec 19: CLAHE -> HSV -> GrabCut':<42} | "
+    f"{_avg(prior_clahe_ref_metrics, 'seed_prec'):>8.4f} | "
+    f"{_avg(prior_clahe_ref_metrics, 'seed_rec'):>8.4f} | "
+    f"{_avg(prior_clahe_ref_metrics, 'iou'):>7.4f} | "
+    f"{_avg(prior_clahe_ref_metrics, 'dice'):>7.4f} | "
+    f"{_avg(prior_clahe_ref_metrics, 'bf1'):>7.4f} | "
+    f"{_avg(prior_clahe_ref_metrics, 'fp_pct'):>6.1f}% | "
+    f"{_avg(prior_clahe_ref_metrics, 'fn_pct'):>6.1f}% | "
+    f"{ag85_ci:>8.1f}%"
+)
 
 # Consistency & Regression Audit (Verify good images are not damaged)
 good_base = [r for r in exp_dev_records if r["base_iou"] >= 0.85]
@@ -3431,13 +3483,11 @@ def _verify_sam_target_alignment(pred_mask, candidates, gt_mask, h_img, w_img):
     gt_cc_count = len(valid_gt_ccs)
 
     best_cc_iou = 0.0
-    best_cc_label = -1
     plausible_egg_cands = [c for c in candidates if c.get("score", 0.0) >= SEED_EXP_CFG["min_candidate_score"]]
     for c in candidates:
         ciou = float(compute_seg_metrics(c["mask"], gt_mask)["iou"])
         if ciou > best_cc_iou:
             best_cc_iou = ciou
-            best_cc_label = c["label"]
 
     if np.sum(pr_b) == 0:
         return "EMPTY_PRED", 1.0, gt_cc_count, len(plausible_egg_cands), best_cc_iou
@@ -3470,7 +3520,6 @@ def _colorize_cc_map(cc_labels, candidates):
     for idx, c in enumerate(candidates):
         col = rng_palette[idx % len(rng_palette)]
         vis[cc_labels == c["label"]] = col
-    # Also render non-kept tiny regions dimly in grey
     kept_set = {c["label"] for c in candidates}
     tiny = (cc_labels > 0) & (~np.isin(cc_labels, list(kept_set)))
     vis[tiny] = [90, 90, 90]
@@ -3512,8 +3561,8 @@ for pref in TARGET_10_PREFIXES:
         "best_cc_iou": best_cc_iou,
     })
 
-def _plot_10worst_8panel(batch, title_str):
-    fig, axes = plt.subplots(len(batch), 8, figsize=(32, 4.1 * len(batch)))
+def _plot_10worst_7panel(batch, title_str):
+    fig, axes = plt.subplots(len(batch), 7, figsize=(28, 4.1 * len(batch)))
     if len(batch) == 1:
         axes = axes[np.newaxis, :]
     for r_idx, item in enumerate(batch):
@@ -3533,23 +3582,22 @@ def _plot_10worst_8panel(batch, title_str):
         sam_ov = create_egg_overlay(img_rgb, gt_mask, color=(0, 200, 255))
 
         unc_tag = " [UNCERTAIN]" if rc["is_uncertain"] else ""
-        axes[r_idx, 0].imshow(img_rgb); axes[r_idx, 0].set_title(f"{pref}{unc_tag}\\nBase IoU={rec['base_iou']:.3f}", fontsize=8.5, fontweight="bold"); axes[r_idx, 0].axis("off")
-        axes[r_idx, 1].imshow(rc["clahe_rgb"]); axes[r_idx, 1].set_title("2. CLAHE Enhanced", fontsize=8.5, color="teal", fontweight="bold"); axes[r_idx, 1].axis("off")
-        axes[r_idx, 2].imshow(rc["raw_hsv"], cmap="gray"); axes[r_idx, 2].set_title("3. Original HSV Mask", fontsize=8.5, color="navy", fontweight="bold"); axes[r_idx, 2].axis("off")
-        axes[r_idx, 3].imshow(cc_vis); axes[r_idx, 3].set_title(f"4. Connected Comps\\nN={len(rc['candidates'])}", fontsize=8.5, fontweight="bold"); axes[r_idx, 3].axis("off")
-        axes[r_idx, 4].imshow(cand_vis); axes[r_idx, 4].set_title(f"5. Selected Candidate\\nScore={rc['best_score']:.2f}", fontsize=8.5, color="darkgreen", fontweight="bold"); axes[r_idx, 4].axis("off")
-        axes[r_idx, 5].imshow(trimap_rgb); axes[r_idx, 5].set_title(f"6. 4-Class Seed Map\\nPrec={mc['seed_prec']*100:.0f}% Rec={mc['seed_rec']*100:.0f}%", fontsize=8.5, color="darkorange", fontweight="bold"); axes[r_idx, 5].axis("off")
-        axes[r_idx, 6].imshow(gc_ov); axes[r_idx, 6].set_title(f"7. Exp C GrabCut\\nIoU={mc['iou']:.3f} FP={mc['fp_pct']:.0f}%", fontsize=8.5, color="purple", fontweight="bold"); axes[r_idx, 6].axis("off")
-        axes[r_idx, 7].imshow(sam_ov); axes[r_idx, 7].set_title(f"8. SAM2 Ref ({item['verdict']})\\nDist={item['cdist']:.2f} BestCC={item['best_cc_iou']:.2f}", fontsize=8.5, color="darkcyan", fontweight="bold"); axes[r_idx, 7].axis("off")
+        axes[r_idx, 0].imshow(img_rgb); axes[r_idx, 0].set_title(f"{pref}{unc_tag}\\n1. Original (Base={rec['base_iou']:.3f})", fontsize=8.5, fontweight="bold"); axes[r_idx, 0].axis("off")
+        axes[r_idx, 1].imshow(rc["raw_hsv"], cmap="gray"); axes[r_idx, 1].set_title("2. HSV Mask (No CLAHE)", fontsize=8.5, color="navy", fontweight="bold"); axes[r_idx, 1].axis("off")
+        axes[r_idx, 2].imshow(cc_vis); axes[r_idx, 2].set_title(f"3. Connected Comps\\nN={len(rc['candidates'])}", fontsize=8.5, fontweight="bold"); axes[r_idx, 2].axis("off")
+        axes[r_idx, 3].imshow(cand_vis); axes[r_idx, 3].set_title(f"4. Candidate Selected\\nScore={rc['best_score']:.2f}", fontsize=8.5, color="darkgreen", fontweight="bold"); axes[r_idx, 3].axis("off")
+        axes[r_idx, 4].imshow(trimap_rgb); axes[r_idx, 4].set_title(f"5. 4-Class Seed Map\\nPrec={mc['seed_prec']*100:.0f}% Rec={mc['seed_rec']*100:.0f}%", fontsize=8.5, color="darkorange", fontweight="bold"); axes[r_idx, 4].axis("off")
+        axes[r_idx, 5].imshow(gc_ov); axes[r_idx, 5].set_title(f"6. Final GrabCut (Exp C)\\nIoU={mc['iou']:.3f} FP={mc['fp_pct']:.0f}%", fontsize=8.5, color="purple", fontweight="bold"); axes[r_idx, 5].axis("off")
+        axes[r_idx, 6].imshow(sam_ov); axes[r_idx, 6].set_title(f"7. SAM2 Ref ({item['verdict']})\\nDist={item['cdist']:.2f} BestCC={item['best_cc_iou']:.2f}", fontsize=8.5, color="darkcyan", fontweight="bold"); axes[r_idx, 6].axis("off")
 
     plt.suptitle(title_str, fontsize=14, fontweight="bold")
     plt.tight_layout()
     plt.show()
 
 if len(target10_results) >= 1:
-    _plot_10worst_8panel(target10_results[:5], "Section 21.1: Failure Cases #1 to #5 (8-Stage Seed Selection Pipeline vs SAM 2)")
+    _plot_10worst_7panel(target10_results[:5], "Section 21.1: Failure Cases #1 to #5 (HSV -> CC -> Validation -> Seed Ref -> GrabCut vs SAM 2)")
 if len(target10_results) > 5:
-    _plot_10worst_8panel(target10_results[5:10], "Section 21.2: Failure Cases #6 to #10 (8-Stage Seed Selection Pipeline vs SAM 2)")
+    _plot_10worst_7panel(target10_results[5:10], "Section 21.2: Failure Cases #6 to #10 (HSV -> CC -> Validation -> Seed Ref -> GrabCut vs SAM 2)")
 
 # Data-Driven Section 6 Final Report Summary (Computed strictly from observed 128-Dev metrics)
 b_sp, c_sp = _avg(exp_metrics["baseline"], "seed_prec"), _avg(exp_metrics["exp_c"], "seed_prec")
@@ -3576,7 +3624,7 @@ print(f"5. Overall Verdict on 128 Dev Split: {verdict_overall}")
 ---
 ## 22. Task 3: Evaluation & Qualitative Analysis on Held-Out Eval Split (32 Images)
 
-Now we run our **HSV (Trial B)**, **LAB (Trial D)**, **`HSV + LAB + GrabCut` (Trial G)**, **`HSV + Canny + GrabCut` (Trial H)**, **`CLAHE -> HSV -> GrabCut` Baseline (Trial I)**, and **`Exp C` (`CLAHE -> HSV -> CC -> Validation -> Seed Refinement -> GrabCut`)** once on the **32 strictly held-out Evaluation (`eval`) images**, treating Task 1 **SAM 2** masks as Ground Truth.
+Now we run our **HSV (Trial B)**, **LAB (Trial D)**, **`HSV + LAB + GrabCut` (Trial G)**, **`HSV + Canny + GrabCut` (Trial H)**, **`CLAHE -> HSV -> GrabCut` (Trial I)**, and **`Exp C` (`HSV -> CC -> Validation -> Seed Refinement -> GrabCut`, No CLAHE)** once on the **32 strictly held-out Evaluation (`eval`) images**, treating Task 1 **SAM 2** masks as Ground Truth.
 
 This measures true zero-leakage generalization and highlights the exact qualitative failure modes for the Task 3 report.
 """))
@@ -3677,8 +3725,8 @@ print(f"{'HSV Refined (Trial B)':<44} | {_avg(eval_hsv_m, 'iou'):>6.4f} | {_avg(
 print(f"{'CIE LAB Refined (Trial D)':<44} | {_avg(eval_lab_m, 'iou'):>6.4f} | {_avg(eval_lab_m, 'dice'):>6.4f} | {_avg(eval_lab_m, 'precision'):>6.4f} | {_avg(eval_lab_m, 'recall'):>6.4f} | {_avg(eval_lab_m, 'bf1'):>6.4f} | {_ag85(eval_lab_m):>8.1f}% | {_avg(eval_lab_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_d):>6.1f} ms")
 print(f"{'HSV + LAB + GrabCut + Smooth (Trial G)':<44} | {_avg(eval_fin_m, 'iou'):>6.4f} | {_avg(eval_fin_m, 'dice'):>6.4f} | {_avg(eval_fin_m, 'precision'):>6.4f} | {_avg(eval_fin_m, 'recall'):>6.4f} | {_avg(eval_fin_m, 'bf1'):>6.4f} | {_ag85(eval_fin_m):>8.1f}% | {_avg(eval_fin_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_g):>6.1f} ms")
 print(f"{'HSV + Canny Edges + GrabCut (Trial H)':<44} | {_avg(eval_hc_m, 'iou'):>6.4f} | {_avg(eval_hc_m, 'dice'):>6.4f} | {_avg(eval_hc_m, 'precision'):>6.4f} | {_avg(eval_hc_m, 'recall'):>6.4f} | {_avg(eval_hc_m, 'bf1'):>6.4f} | {_ag85(eval_hc_m):>8.1f}% | {_avg(eval_hc_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_h):>6.1f} ms")
-print(f"{'CLAHE -> HSV -> GrabCut (Trial I Base)':<44} | {_avg(eval_chg_m, 'iou'):>6.4f} | {_avg(eval_chg_m, 'dice'):>6.4f} | {_avg(eval_chg_m, 'precision'):>6.4f} | {_avg(eval_chg_m, 'recall'):>6.4f} | {_avg(eval_chg_m, 'bf1'):>6.4f} | {_ag85(eval_chg_m):>8.1f}% | {_avg(eval_chg_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_i):>6.1f} ms")
-print(f"{'Exp C: Seed-Refined CLAHE->HSV->CC->GrabCut':<44} | {_avg(eval_expc_m, 'iou'):>6.4f} | {_avg(eval_expc_m, 'dice'):>6.4f} | {_avg(eval_expc_m, 'precision'):>6.4f} | {_avg(eval_expc_m, 'recall'):>6.4f} | {_avg(eval_expc_m, 'bf1'):>6.4f} | {_ag85(eval_expc_m):>8.1f}% | {_avg(eval_expc_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_c):>6.1f} ms")
+print(f"{'CLAHE -> HSV -> GrabCut (Trial I)':<44} | {_avg(eval_chg_m, 'iou'):>6.4f} | {_avg(eval_chg_m, 'dice'):>6.4f} | {_avg(eval_chg_m, 'precision'):>6.4f} | {_avg(eval_chg_m, 'recall'):>6.4f} | {_avg(eval_chg_m, 'bf1'):>6.4f} | {_ag85(eval_chg_m):>8.1f}% | {_avg(eval_chg_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_i):>6.1f} ms")
+print(f"{'Exp C: HSV->CC->Val->SeedRef->GrabCut':<44} | {_avg(eval_expc_m, 'iou'):>6.4f} | {_avg(eval_expc_m, 'dice'):>6.4f} | {_avg(eval_expc_m, 'precision'):>6.4f} | {_avg(eval_expc_m, 'recall'):>6.4f} | {_avg(eval_expc_m, 'bf1'):>6.4f} | {_ag85(eval_expc_m):>8.1f}% | {_avg(eval_expc_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_c):>6.1f} ms")
 
 # Qualitative Visual Comparison vs. SAM 2 Across Classical Pipelines (Best, Median, Challenging Eval)
 sorted_eval = sorted(eval_records, key=lambda r: r["final_iou"], reverse=True)
@@ -3703,8 +3751,8 @@ for r_idx, (rec, tag) in enumerate(zip(eval_picks, eval_tags)):
         (create_egg_overlay(img_rgb, p_b, color=(255, 0, 0)), f"HSV (Trial B)\\nIoU={rec['hsv_iou']:.3f}", "navy"),
         (create_egg_overlay(img_rgb, p_d, color=(255, 0, 0)), f"LAB (Trial D)\\nIoU={rec['lab_iou']:.3f}", "green"),
         (create_egg_overlay(img_rgb, p_g, color=(255, 0, 0)), f"HSV+LAB+GC (G)\\nIoU={rec['hsv_lab_gc_iou']:.3f}", "teal"),
-        (create_egg_overlay(img_rgb, p_i, color=(255, 0, 0)), f"Base C+HSV+GC (I)\\nIoU={rec['clahe_hsv_gc_iou']:.3f}", "brown"),
-        (create_egg_overlay(img_rgb, p_c, color=(255, 0, 0)), f"Exp C Seed-Ref\\nIoU={rec['exp_c_seed_refined_iou']:.3f}", "purple"),
+        (create_egg_overlay(img_rgb, p_i, color=(255, 0, 0)), f"CLAHE+HSV+GC (I)\\nIoU={rec['clahe_hsv_gc_iou']:.3f}", "brown"),
+        (create_egg_overlay(img_rgb, p_c, color=(255, 0, 0)), f"Exp C HSV->CC->GC\\nIoU={rec['exp_c_seed_refined_iou']:.3f}", "purple"),
     ]
     for c_idx, (im_vis, title, col) in enumerate(panels):
         axes[r_idx, c_idx].imshow(im_vis)
@@ -3758,7 +3806,7 @@ print("Task 4 ready to track individual eggs across the spinning video sequence!
 3. **Task 2 Completed (`HSV + LAB`, Boundary Refinement & Foreground Seed Selection)**:
    - Kept **HSV** and **CIE LAB** as the two core approaches (archiving Random Walker variants to `archive/random_walker_experiments.py`).
    - Diagnosed boundary failure modes (`FP` bleed vs. `FN` shaded rims) and audited the 10 worst Dev failures (Section 20).
-   - Ran a 4-arm controlled ablation in Section 21 (**Baseline `CLAHE -> HSV -> GrabCut`**, **Exp A `+ Connected Components`**, **Exp B `+ Candidate Validation`**, **Exp C `+ Morphological Foreground Seed Refinement`**) with SAM 2 alignment verification.
+   - Ran a 4-arm controlled ablation in Section 21 (**Baseline `HSV -> GrabCut`**, **Exp A `+ Connected Components`**, **Exp B `+ Candidate Validation`**, **Exp C `+ Morphological Foreground Seed Refinement`** — zero CLAHE) with SAM 2 alignment verification.
 4. **Task 3 Completed**: Quantitative & qualitative evaluation on the `32` held-out Eval images against SAM 2 Ground Truth.
 5. **Task 4 Next**: Run multi-egg tracking on the spinning egg YouTube video.
 """))

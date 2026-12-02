@@ -2125,8 +2125,24 @@ CHG_OVERLAYS_DIR = os.path.join(CLAHE_HSV_GC_DIR, "overlays")
 os.makedirs(CHG_MASKS_DIR, exist_ok=True)
 os.makedirs(CHG_OVERLAYS_DIR, exist_ok=True)
 
+import time
+
+def _sam_agreement_stats(pred_list_or_paths, is_paths=False):
+    \"\"\"Helper to compute IoU>=0.85 rate and Area Ratio vs SAM 2 GT on Dev items.\"\"\"
+    ious, area_ratios = [], []
+    for item, pred in zip(dev_items, pred_list_or_paths):
+        gt_m = cv2.imread(item["gt_mask_path"], cv2.IMREAD_GRAYSCALE)
+        pm = cv2.imread(pred, cv2.IMREAD_GRAYSCALE) if is_paths else pred
+        m = compute_seg_metrics(pm, gt_m)
+        ious.append(m["iou"])
+        gt_area = max(1, int(np.sum(gt_m > 0)))
+        area_ratios.append(float(np.sum(pm > 0)) / gt_area)
+    agree85 = 100.0 * float(np.mean([1.0 if x >= 0.85 else 0.0 for x in ious])) if ious else 0.0
+    return agree85, float(np.mean(area_ratios)) if area_ratios else 0.0
+
 trial_i0_metrics = []  # Intermediate: CLAHE -> HSV
 trial_i_metrics = []   # Final: CLAHE -> HSV -> GrabCut
+trial_i_times_ms = []
 chg_dev_records = []
 
 for item in tqdm(dev_items, desc="CLAHE -> HSV -> GrabCut (128 Dev Images)"):
@@ -2134,14 +2150,18 @@ for item in tqdm(dev_items, desc="CLAHE -> HSV -> GrabCut (128 Dev Images)"):
     img_rgb = cv2.cvtColor(cv2.imread(item["image_path"]), cv2.COLOR_BGR2RGB)
     gt_mask = cv2.imread(item["gt_mask_path"], cv2.IMREAD_GRAYSCALE)
 
+    t0 = time.perf_counter()
     pred_i, _, pred_i0, _ = segment_egg_clahe_hsv_grabcut(img_rgb)
+    trial_i_times_ms.append((time.perf_counter() - t0) * 1000.0)
 
     mi0 = compute_seg_metrics(pred_i0, gt_mask)
     mi0["bf1"] = compute_boundary_f1(pred_i0, gt_mask, tol=3)
+    mi0["area_ratio"] = float(np.sum(pred_i0 > 0)) / max(1, int(np.sum(gt_mask > 0)))
     trial_i0_metrics.append(mi0)
 
     mi = compute_seg_metrics(pred_i, gt_mask)
     mi["bf1"] = compute_boundary_f1(pred_i, gt_mask, tol=3)
+    mi["area_ratio"] = float(np.sum(pred_i > 0)) / max(1, int(np.sum(gt_mask > 0)))
     trial_i_metrics.append(mi)
 
     stem = os.path.splitext(fname)[0]
@@ -2157,6 +2177,7 @@ for item in tqdm(dev_items, desc="CLAHE -> HSV -> GrabCut (128 Dev Images)"):
         "clahe_hsv_gc_iou": round(mi["iou"], 4),
         "clahe_hsv_gc_dice": round(mi["dice"], 4),
         "clahe_hsv_gc_bf1": round(mi["bf1"], 4),
+        "area_ratio_vs_sam2": round(mi["area_ratio"], 4),
         "mask_path": m_path,
         "overlay_path": o_path,
     })
@@ -2167,19 +2188,32 @@ with open(chg_csv, "w", newline="") as f:
     writer.writeheader()
     writer.writerows(chg_dev_records)
 
-print("\\n--- DEV COMPARISON: HSV vs. LAB vs. BOUNDARY PIPELINES (128 DEV IMAGES) ---")
-print(f"{'Method':<52} | {'IoU':>7} | {'Dice':>7} | {'Prec':>7} | {'Rec':>7} | {'BF1(3px)':>8}")
-print("-" * 100)
-print(f"{'Trial B: HSV Refined + Shape Prior':<52} | {_avg(trial_b_metrics, 'iou'):>7.4f} | {_avg(trial_b_metrics, 'dice'):>7.4f} | {_avg(trial_b_metrics, 'precision'):>7.4f} | {_avg(trial_b_metrics, 'recall'):>7.4f} | {np.mean(hsv_b_bf1):>8.4f}")
-print(f"{'Trial D: LAB CLAHE + Otsu + Shape Prior':<52} | {_avg(trial_d_metrics, 'iou'):>7.4f} | {_avg(trial_d_metrics, 'dice'):>7.4f} | {_avg(trial_d_metrics, 'precision'):>7.4f} | {_avg(trial_d_metrics, 'recall'):>7.4f} | {np.mean(lab_d_bf1):>8.4f}")
-print(f"{'Trial G: HSV+LAB + GrabCut + Smooth':<52} | {_avg(trial_g_metrics, 'iou'):>7.4f} | {_avg(trial_g_metrics, 'dice'):>7.4f} | {_avg(trial_g_metrics, 'precision'):>7.4f} | {_avg(trial_g_metrics, 'recall'):>7.4f} | {_avg(trial_g_metrics, 'bf1'):>8.4f}")
-print(f"{'Trial H: HSV + Canny Edges + GrabCut':<52} | {_avg(trial_h_metrics, 'iou'):>7.4f} | {_avg(trial_h_metrics, 'dice'):>7.4f} | {_avg(trial_h_metrics, 'precision'):>7.4f} | {_avg(trial_h_metrics, 'recall'):>7.4f} | {_avg(trial_h_metrics, 'bf1'):>8.4f}")
-print(f"{'Stage I0: CLAHE -> HSV (Intermediate)':<52} | {_avg(trial_i0_metrics, 'iou'):>7.4f} | {_avg(trial_i0_metrics, 'dice'):>7.4f} | {_avg(trial_i0_metrics, 'precision'):>7.4f} | {_avg(trial_i0_metrics, 'recall'):>7.4f} | {_avg(trial_i0_metrics, 'bf1'):>8.4f}")
-print(f"{'Trial I: CLAHE -> HSV -> GrabCut (Pipeline)':<52} | {_avg(trial_i_metrics, 'iou'):>7.4f} | {_avg(trial_i_metrics, 'dice'):>7.4f} | {_avg(trial_i_metrics, 'precision'):>7.4f} | {_avg(trial_i_metrics, 'recall'):>7.4f} | {_avg(trial_i_metrics, 'bf1'):>8.4f}")
+# Agreement stats vs SAM 2 across prior classical trials
+b_ag85, b_ar = _sam_agreement_stats([hsv_by_name[it["filename"]]["hsv_mask_path"] for it in dev_items], is_paths=True)
+d_ag85, d_ar = _sam_agreement_stats([lab_by_name[it["filename"]]["lab_mask_path"] for it in dev_items], is_paths=True)
+g_ag85 = 100.0 * float(np.mean([1.0 if m["iou"] >= 0.85 else 0.0 for m in trial_g_metrics]))
+h_ag85 = 100.0 * float(np.mean([1.0 if m["iou"] >= 0.85 else 0.0 for m in trial_h_metrics]))
+i0_ag85 = 100.0 * float(np.mean([1.0 if m["iou"] >= 0.85 else 0.0 for m in trial_i0_metrics]))
+i_ag85 = 100.0 * float(np.mean([1.0 if m["iou"] >= 0.85 else 0.0 for m in trial_i_metrics]))
+
+g_ar = float(np.mean([float(np.sum(cv2.imread(r["mask_path"], cv2.IMREAD_GRAYSCALE) > 0)) / max(1, int(np.sum(cv2.imread(summary_map[r["filename"]]["mask_path"], cv2.IMREAD_GRAYSCALE) > 0))) for r in boundary_dev_records]))
+h_ar = float(np.mean([float(np.sum(cv2.imread(r["mask_path"], cv2.IMREAD_GRAYSCALE) > 0)) / max(1, int(np.sum(cv2.imread(summary_map[r["filename"]]["mask_path"], cv2.IMREAD_GRAYSCALE) > 0))) for r in hc_dev_records]))
+
+print("\\n--- DEV COMPARISON vs. SAM 2 GROUND TRUTH (128 DEV IMAGES) ---")
+print(f"{'Method':<44} | {'IoU':>6} | {'Dice':>6} | {'Prec':>6} | {'Rec':>6} | {'BF1':>6} | {'IoU>=0.85':>9} | {'Area/SAM2':>9}")
+print("-" * 114)
+print(f"{'SAM 2 (sam2.1_hiera_large.pt - GT Ref)':<44} | {1.0000:>6.4f} | {1.0000:>6.4f} | {1.0000:>6.4f} | {1.0000:>6.4f} | {1.0000:>6.4f} | {'100.0%':>9} | {1.0000:>9.3f}")
+print(f"{'Trial B: HSV Refined + Shape Prior':<44} | {_avg(trial_b_metrics, 'iou'):>6.4f} | {_avg(trial_b_metrics, 'dice'):>6.4f} | {_avg(trial_b_metrics, 'precision'):>6.4f} | {_avg(trial_b_metrics, 'recall'):>6.4f} | {np.mean(hsv_b_bf1):>6.4f} | {b_ag85:>8.1f}% | {b_ar:>9.3f}")
+print(f"{'Trial D: LAB CLAHE + Otsu + Shape Prior':<44} | {_avg(trial_d_metrics, 'iou'):>6.4f} | {_avg(trial_d_metrics, 'dice'):>6.4f} | {_avg(trial_d_metrics, 'precision'):>6.4f} | {_avg(trial_d_metrics, 'recall'):>6.4f} | {np.mean(lab_d_bf1):>6.4f} | {d_ag85:>8.1f}% | {d_ar:>9.3f}")
+print(f"{'Trial G: HSV+LAB + GrabCut + Smooth':<44} | {_avg(trial_g_metrics, 'iou'):>6.4f} | {_avg(trial_g_metrics, 'dice'):>6.4f} | {_avg(trial_g_metrics, 'precision'):>6.4f} | {_avg(trial_g_metrics, 'recall'):>6.4f} | {_avg(trial_g_metrics, 'bf1'):>6.4f} | {g_ag85:>8.1f}% | {g_ar:>9.3f}")
+print(f"{'Trial H: HSV + Canny Edges + GrabCut':<44} | {_avg(trial_h_metrics, 'iou'):>6.4f} | {_avg(trial_h_metrics, 'dice'):>6.4f} | {_avg(trial_h_metrics, 'precision'):>6.4f} | {_avg(trial_h_metrics, 'recall'):>6.4f} | {_avg(trial_h_metrics, 'bf1'):>6.4f} | {h_ag85:>8.1f}% | {h_ar:>9.3f}")
+print(f"{'Stage I0: CLAHE -> HSV (Intermediate)':<44} | {_avg(trial_i0_metrics, 'iou'):>6.4f} | {_avg(trial_i0_metrics, 'dice'):>6.4f} | {_avg(trial_i0_metrics, 'precision'):>6.4f} | {_avg(trial_i0_metrics, 'recall'):>6.4f} | {_avg(trial_i0_metrics, 'bf1'):>6.4f} | {i0_ag85:>8.1f}% | {_avg(trial_i0_metrics, 'area_ratio'):>9.3f}")
+print(f"{'Trial I: CLAHE -> HSV -> GrabCut':<44} | {_avg(trial_i_metrics, 'iou'):>6.4f} | {_avg(trial_i_metrics, 'dice'):>6.4f} | {_avg(trial_i_metrics, 'precision'):>6.4f} | {_avg(trial_i_metrics, 'recall'):>6.4f} | {_avg(trial_i_metrics, 'bf1'):>6.4f} | {i_ag85:>8.1f}% | {_avg(trial_i_metrics, 'area_ratio'):>9.3f}")
+print(f"Mean CPU Latency for CLAHE -> HSV -> GrabCut: {np.mean(trial_i_times_ms):.1f} ms/image")
 """))
 
     cells.append(code("""
-# Visualize every stage of CLAHE -> HSV -> GrabCut (Best, Median, Biggest Gain over Raw HSV)
+# Visualize every stage of CLAHE -> HSV -> GrabCut + Direct Comparison vs SAM 2 (128 Dev Split)
 sorted_chg = sorted(chg_dev_records, key=lambda r: r["clahe_hsv_gc_iou"], reverse=True)
 gain_chg = max(chg_dev_records, key=lambda r: r["clahe_hsv_gc_iou"] - r["hsv_iou"])
 picks_chg = [sorted_chg[0], sorted_chg[len(sorted_chg) // 2], gain_chg]
@@ -2201,7 +2235,43 @@ for r_idx, (rec, tag) in enumerate(zip(picks_chg, tags_chg)):
     axes[r_idx, 4].imshow(pred_i, cmap="gray"); axes[r_idx, 4].set_title(f"5. GrabCut Final Mask\\nIoU={rec['clahe_hsv_gc_iou']:.3f} BF1={rec['clahe_hsv_gc_bf1']:.3f}", fontsize=9, color="purple", fontweight="bold"); axes[r_idx, 4].axis("off")
     axes[r_idx, 5].imshow(overlay_i); axes[r_idx, 5].set_title(f"6. Final Red Overlay\\nDice={rec['clahe_hsv_gc_dice']:.3f}", fontsize=9, color="darkred", fontweight="bold"); axes[r_idx, 5].axis("off")
 
-plt.suptitle("Section 19: CLAHE -> HSV -> GrabCut Pipeline (128 Dev Split)", fontsize=14, fontweight="bold")
+plt.suptitle("Section 19: CLAHE -> HSV -> GrabCut Pipeline Stages (128 Dev Split)", fontsize=14, fontweight="bold")
+plt.tight_layout()
+plt.show()
+
+# ----------------------------------------------------------------------------
+# Direct Visual Comparison: SAM 2 vs. CLAHE -> HSV -> GrabCut (Dev Split)
+# ----------------------------------------------------------------------------
+def _draw_sam_vs_pred_contours(image_rgb, pred_mask, sam_mask):
+    vis = create_boundary_error_map(image_rgb, pred_mask, sam_mask, alpha=0.35)
+    sam_cnts, _ = cv2.findContours((sam_mask > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    pred_cnts, _ = cv2.findContours((pred_mask > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cv2.drawContours(vis, sam_cnts, -1, (0, 255, 255), 2)   # Cyan = SAM 2 boundary
+    cv2.drawContours(vis, pred_cnts, -1, (255, 60, 60), 2)  # Red = CLAHE->HSV->GC boundary
+    return vis
+
+sam_cmp_picks = [sorted_chg[0], sorted_chg[len(sorted_chg) // 2], sorted_chg[-1]]
+sam_cmp_tags = ["Best Match vs SAM 2", "Median Match vs SAM 2", "Challenging Gap vs SAM 2"]
+
+fig, axes = plt.subplots(len(sam_cmp_picks), 6, figsize=(24, 12))
+for r_idx, (rec, tag) in enumerate(zip(sam_cmp_picks, sam_cmp_tags)):
+    fname = rec["filename"]
+    img_rgb = cv2.cvtColor(cv2.imread(summary_map[fname]["image_path"]), cv2.COLOR_BGR2RGB)
+    sam_mask = cv2.imread(summary_map[fname]["mask_path"], cv2.IMREAD_GRAYSCALE)
+    pred_mask = cv2.imread(rec["mask_path"], cv2.IMREAD_GRAYSCALE)
+    sam_ov = create_egg_overlay(img_rgb, sam_mask, color=(0, 200, 255))
+    pred_ov = create_egg_overlay(img_rgb, pred_mask, color=(255, 0, 0))
+    contour_diff = _draw_sam_vs_pred_contours(img_rgb, pred_mask, sam_mask)
+    short_f = fname.split("_jpg")[0]
+
+    axes[r_idx, 0].imshow(img_rgb); axes[r_idx, 0].set_title(f"{tag}\\n{short_f}", fontsize=9, fontweight="bold"); axes[r_idx, 0].axis("off")
+    axes[r_idx, 1].imshow(sam_mask, cmap="gray"); axes[r_idx, 1].set_title("SAM 2 Mask (Ref)", fontsize=9, color="darkcyan", fontweight="bold"); axes[r_idx, 1].axis("off")
+    axes[r_idx, 2].imshow(sam_ov); axes[r_idx, 2].set_title("SAM 2 Overlay (Cyan)", fontsize=9, color="darkcyan", fontweight="bold"); axes[r_idx, 2].axis("off")
+    axes[r_idx, 3].imshow(pred_mask, cmap="gray"); axes[r_idx, 3].set_title(f"CLAHE->HSV->GC Mask\\nIoU={rec['clahe_hsv_gc_iou']:.3f} | Dice={rec['clahe_hsv_gc_dice']:.3f}", fontsize=9, color="purple", fontweight="bold"); axes[r_idx, 3].axis("off")
+    axes[r_idx, 4].imshow(pred_ov); axes[r_idx, 4].set_title(f"CLAHE->HSV->GC Overlay\\nArea/SAM2={rec['area_ratio_vs_sam2']:.2f}x", fontsize=9, color="darkred", fontweight="bold"); axes[r_idx, 4].axis("off")
+    axes[r_idx, 5].imshow(contour_diff); axes[r_idx, 5].set_title(f"Boundary Diff (BF1={rec['clahe_hsv_gc_bf1']:.3f})\\nCyan=SAM2 Red=Ours | FP/FN", fontsize=9, fontweight="bold"); axes[r_idx, 5].axis("off")
+
+plt.suptitle("Section 19.1: SAM 2 vs. CLAHE -> HSV -> GrabCut Visual Comparison (128 Dev Split)", fontsize=14, fontweight="bold")
 plt.tight_layout()
 plt.show()
 """))
@@ -2229,6 +2299,7 @@ os.makedirs(EVAL_MASKS_DIR, exist_ok=True)
 os.makedirs(EVAL_OVERLAYS_DIR, exist_ok=True)
 
 eval_hsv_m, eval_lab_m, eval_fin_m, eval_hc_m, eval_chg_m = [], [], [], [], []
+eval_t_b, eval_t_d, eval_t_g, eval_t_h, eval_t_i, eval_t_sam2 = [], [], [], [], [], []
 eval_records = []
 
 for item in tqdm(eval_items, desc="Task 3 Eval Split (32 Held-Out Images)"):
@@ -2236,18 +2307,30 @@ for item in tqdm(eval_items, desc="Task 3 Eval Split (32 Held-Out Images)"):
     img_bgr = cv2.imread(item["image_path"])
     img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
     gt_mask = cv2.imread(item["gt_mask_path"], cv2.IMREAD_GRAYSCALE)
+    gt_area = max(1, int(np.sum(gt_mask > 0)))
 
-    p_hsv, _ = segment_egg_hsv_refined(img_rgb)
-    p_lab, _ = segment_egg_lab_refined(img_rgb)
-    p_fin = segment_egg_hsv_lab_grabcut(img_rgb, smooth_boundary=True)
-    p_hc, _, _, _ = segment_egg_hsv_canny_grabcut(img_rgb)
-    p_chg, _, _, _ = segment_egg_clahe_hsv_grabcut(img_rgb)
+    # Optional live SAM 2 latency check on GPU for speed comparison
+    if "predictor" in globals() and predictor is not None:
+        try:
+            t0 = time.perf_counter()
+            predictor.set_image(img_rgb)
+            h_e, w_e = img_rgb.shape[:2]
+            predictor.predict(point_coords=np.array([[w_e // 2, h_e // 2]]), point_labels=np.array([1]), multimask_output=True)
+            eval_t_sam2.append((time.perf_counter() - t0) * 1000.0)
+        except Exception:
+            pass
 
-    mh = compute_seg_metrics(p_hsv, gt_mask); mh["bf1"] = compute_boundary_f1(p_hsv, gt_mask, tol=3)
-    ml = compute_seg_metrics(p_lab, gt_mask); ml["bf1"] = compute_boundary_f1(p_lab, gt_mask, tol=3)
-    mf = compute_seg_metrics(p_fin, gt_mask); mf["bf1"] = compute_boundary_f1(p_fin, gt_mask, tol=3)
-    mhc = compute_seg_metrics(p_hc, gt_mask); mhc["bf1"] = compute_boundary_f1(p_hc, gt_mask, tol=3)
-    mchg = compute_seg_metrics(p_chg, gt_mask); mchg["bf1"] = compute_boundary_f1(p_chg, gt_mask, tol=3)
+    t0 = time.perf_counter(); p_hsv, _ = segment_egg_hsv_refined(img_rgb); eval_t_b.append((time.perf_counter() - t0) * 1000.0)
+    t0 = time.perf_counter(); p_lab, _ = segment_egg_lab_refined(img_rgb); eval_t_d.append((time.perf_counter() - t0) * 1000.0)
+    t0 = time.perf_counter(); p_fin = segment_egg_hsv_lab_grabcut(img_rgb, smooth_boundary=True); eval_t_g.append((time.perf_counter() - t0) * 1000.0)
+    t0 = time.perf_counter(); p_hc, _, _, _ = segment_egg_hsv_canny_grabcut(img_rgb); eval_t_h.append((time.perf_counter() - t0) * 1000.0)
+    t0 = time.perf_counter(); p_chg, _, _, _ = segment_egg_clahe_hsv_grabcut(img_rgb); eval_t_i.append((time.perf_counter() - t0) * 1000.0)
+
+    mh = compute_seg_metrics(p_hsv, gt_mask); mh["bf1"] = compute_boundary_f1(p_hsv, gt_mask, tol=3); mh["area_ratio"] = float(np.sum(p_hsv > 0)) / gt_area
+    ml = compute_seg_metrics(p_lab, gt_mask); ml["bf1"] = compute_boundary_f1(p_lab, gt_mask, tol=3); ml["area_ratio"] = float(np.sum(p_lab > 0)) / gt_area
+    mf = compute_seg_metrics(p_fin, gt_mask); mf["bf1"] = compute_boundary_f1(p_fin, gt_mask, tol=3); mf["area_ratio"] = float(np.sum(p_fin > 0)) / gt_area
+    mhc = compute_seg_metrics(p_hc, gt_mask); mhc["bf1"] = compute_boundary_f1(p_hc, gt_mask, tol=3); mhc["area_ratio"] = float(np.sum(p_hc > 0)) / gt_area
+    mchg = compute_seg_metrics(p_chg, gt_mask); mchg["bf1"] = compute_boundary_f1(p_chg, gt_mask, tol=3); mchg["area_ratio"] = float(np.sum(p_chg > 0)) / gt_area
 
     eval_hsv_m.append(mh)
     eval_lab_m.append(ml)
@@ -2274,6 +2357,7 @@ for item in tqdm(eval_items, desc="Task 3 Eval Split (32 Held-Out Images)"):
         "final_precision": round(mchg["precision"], 4),
         "final_recall": round(mchg["recall"], 4),
         "final_bf1": round(mchg["bf1"], 4),
+        "area_ratio_vs_sam2": round(mchg["area_ratio"], 4),
         "mask_path": m_path,
         "overlay_path": o_path,
     })
@@ -2284,16 +2368,56 @@ with open(eval_csv, "w", newline="") as f:
     writer.writeheader()
     writer.writerows(eval_records)
 
-print("\\n--- TASK 3 QUANTITATIVE RESULTS (32 HELD-OUT EVAL IMAGES vs SAM 2 GT) ---")
-print(f"{'Model':<50} | {'IoU':>7} | {'Dice':>7} | {'Prec':>7} | {'Rec':>7} | {'BF1(3px)':>8}")
-print("-" * 98)
-print(f"{'HSV Refined (Trial B)':<50} | {_avg(eval_hsv_m, 'iou'):>7.4f} | {_avg(eval_hsv_m, 'dice'):>7.4f} | {_avg(eval_hsv_m, 'precision'):>7.4f} | {_avg(eval_hsv_m, 'recall'):>7.4f} | {_avg(eval_hsv_m, 'bf1'):>8.4f}")
-print(f"{'CIE LAB Refined (Trial D)':<50} | {_avg(eval_lab_m, 'iou'):>7.4f} | {_avg(eval_lab_m, 'dice'):>7.4f} | {_avg(eval_lab_m, 'precision'):>7.4f} | {_avg(eval_lab_m, 'recall'):>7.4f} | {_avg(eval_lab_m, 'bf1'):>8.4f}")
-print(f"{'HSV + LAB + GrabCut + Smooth (Trial G)':<50} | {_avg(eval_fin_m, 'iou'):>7.4f} | {_avg(eval_fin_m, 'dice'):>7.4f} | {_avg(eval_fin_m, 'precision'):>7.4f} | {_avg(eval_fin_m, 'recall'):>7.4f} | {_avg(eval_fin_m, 'bf1'):>8.4f}")
-print(f"{'HSV + Canny Edges + GrabCut (Trial H)':<50} | {_avg(eval_hc_m, 'iou'):>7.4f} | {_avg(eval_hc_m, 'dice'):>7.4f} | {_avg(eval_hc_m, 'precision'):>7.4f} | {_avg(eval_hc_m, 'recall'):>7.4f} | {_avg(eval_hc_m, 'bf1'):>8.4f}")
-print(f"{'CLAHE -> HSV -> GrabCut (Trial I)':<50} | {_avg(eval_chg_m, 'iou'):>7.4f} | {_avg(eval_chg_m, 'dice'):>7.4f} | {_avg(eval_chg_m, 'precision'):>7.4f} | {_avg(eval_chg_m, 'recall'):>7.4f} | {_avg(eval_chg_m, 'bf1'):>8.4f}")
+def _ag85(lst):
+    return 100.0 * float(np.mean([1.0 if m["iou"] >= 0.85 else 0.0 for m in lst])) if lst else 0.0
 
-# Qualitative Error Analysis: Plot Worst 4 Failure Cases on Held-Out Eval Split
+sam2_lat = f"{np.mean(eval_t_sam2):.1f} ms" if eval_t_sam2 else "--"
+print("\\n--- TASK 3 QUANTITATIVE COMPARISON vs. SAM 2 (32 HELD-OUT EVAL IMAGES) ---")
+print(f"{'Model':<42} | {'IoU':>6} | {'Dice':>6} | {'Prec':>6} | {'Rec':>6} | {'BF1':>6} | {'IoU>=0.85':>9} | {'Area/SAM2':>9} | {'Time/Img':>9}")
+print("-" * 123)
+print(f"{'SAM 2 (sam2.1_hiera_large.pt - GT Ref)':<42} | {1.0000:>6.4f} | {1.0000:>6.4f} | {1.0000:>6.4f} | {1.0000:>6.4f} | {1.0000:>6.4f} | {'100.0%':>9} | {1.000:>9.3f} | {sam2_lat:>9}")
+print(f"{'HSV Refined (Trial B)':<42} | {_avg(eval_hsv_m, 'iou'):>6.4f} | {_avg(eval_hsv_m, 'dice'):>6.4f} | {_avg(eval_hsv_m, 'precision'):>6.4f} | {_avg(eval_hsv_m, 'recall'):>6.4f} | {_avg(eval_hsv_m, 'bf1'):>6.4f} | {_ag85(eval_hsv_m):>8.1f}% | {_avg(eval_hsv_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_b):>6.1f} ms")
+print(f"{'CIE LAB Refined (Trial D)':<42} | {_avg(eval_lab_m, 'iou'):>6.4f} | {_avg(eval_lab_m, 'dice'):>6.4f} | {_avg(eval_lab_m, 'precision'):>6.4f} | {_avg(eval_lab_m, 'recall'):>6.4f} | {_avg(eval_lab_m, 'bf1'):>6.4f} | {_ag85(eval_lab_m):>8.1f}% | {_avg(eval_lab_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_d):>6.1f} ms")
+print(f"{'HSV + LAB + GrabCut + Smooth (Trial G)':<42} | {_avg(eval_fin_m, 'iou'):>6.4f} | {_avg(eval_fin_m, 'dice'):>6.4f} | {_avg(eval_fin_m, 'precision'):>6.4f} | {_avg(eval_fin_m, 'recall'):>6.4f} | {_avg(eval_fin_m, 'bf1'):>6.4f} | {_ag85(eval_fin_m):>8.1f}% | {_avg(eval_fin_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_g):>6.1f} ms")
+print(f"{'HSV + Canny Edges + GrabCut (Trial H)':<42} | {_avg(eval_hc_m, 'iou'):>6.4f} | {_avg(eval_hc_m, 'dice'):>6.4f} | {_avg(eval_hc_m, 'precision'):>6.4f} | {_avg(eval_hc_m, 'recall'):>6.4f} | {_avg(eval_hc_m, 'bf1'):>6.4f} | {_ag85(eval_hc_m):>8.1f}% | {_avg(eval_hc_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_h):>6.1f} ms")
+print(f"{'CLAHE -> HSV -> GrabCut (Trial I)':<42} | {_avg(eval_chg_m, 'iou'):>6.4f} | {_avg(eval_chg_m, 'dice'):>6.4f} | {_avg(eval_chg_m, 'precision'):>6.4f} | {_avg(eval_chg_m, 'recall'):>6.4f} | {_avg(eval_chg_m, 'bf1'):>6.4f} | {_ag85(eval_chg_m):>8.1f}% | {_avg(eval_chg_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_i):>6.1f} ms")
+
+# Qualitative Visual Comparison vs. SAM 2 Across Classical Pipelines (Best, Median, Challenging Eval)
+sorted_eval = sorted(eval_records, key=lambda r: r["final_iou"], reverse=True)
+eval_picks = [sorted_eval[0], sorted_eval[len(sorted_eval) // 2], sorted_eval[-1]]
+eval_tags = ["Best Eval Match", "Median Eval Match", "Hardest Eval Case"]
+
+fig, axes = plt.subplots(len(eval_picks), 7, figsize=(28, 12))
+for r_idx, (rec, tag) in enumerate(zip(eval_picks, eval_tags)):
+    fname = rec["filename"]
+    img_rgb = cv2.cvtColor(cv2.imread(summary_map[fname]["image_path"]), cv2.COLOR_BGR2RGB)
+    gt_mask = cv2.imread(summary_map[fname]["mask_path"], cv2.IMREAD_GRAYSCALE)
+    p_b, _ = segment_egg_hsv_refined(img_rgb)
+    p_d, _ = segment_egg_lab_refined(img_rgb)
+    p_g = segment_egg_hsv_lab_grabcut(img_rgb, smooth_boundary=True)
+    p_h, _, _, _ = segment_egg_hsv_canny_grabcut(img_rgb)
+    p_i = cv2.imread(rec["mask_path"], cv2.IMREAD_GRAYSCALE)
+    short_f = fname.split("_jpg")[0]
+
+    panels = [
+        (img_rgb, f"{tag}\\n{short_f}", "black"),
+        (create_egg_overlay(img_rgb, gt_mask, color=(0, 200, 255)), "SAM 2 GT Ref\\n(Cyan Overlay)", "darkcyan"),
+        (create_egg_overlay(img_rgb, p_b, color=(255, 0, 0)), f"HSV (Trial B)\\nIoU={rec['hsv_iou']:.3f}", "navy"),
+        (create_egg_overlay(img_rgb, p_d, color=(255, 0, 0)), f"LAB (Trial D)\\nIoU={rec['lab_iou']:.3f}", "green"),
+        (create_egg_overlay(img_rgb, p_g, color=(255, 0, 0)), f"HSV+LAB+GC (G)\\nIoU={rec['hsv_lab_gc_iou']:.3f}", "teal"),
+        (create_egg_overlay(img_rgb, p_h, color=(255, 0, 0)), f"HSV+Canny+GC (H)\\nIoU={rec['hsv_canny_gc_iou']:.3f}", "brown"),
+        (create_egg_overlay(img_rgb, p_i, color=(255, 0, 0)), f"CLAHE->HSV->GC (I)\\nIoU={rec['clahe_hsv_gc_iou']:.3f}", "purple"),
+    ]
+    for c_idx, (im_vis, title, col) in enumerate(panels):
+        axes[r_idx, c_idx].imshow(im_vis)
+        axes[r_idx, c_idx].set_title(title, fontsize=9, color=col, fontweight="bold")
+        axes[r_idx, c_idx].axis("off")
+
+plt.suptitle("Task 3 Side-by-Side Comparison: SAM 2 vs. All Classical Pipelines (32 Held-Out Eval Split)", fontsize=14, fontweight="bold")
+plt.tight_layout()
+plt.show()
+
+# Qualitative Error Analysis: Plot Worst 4 Failure Cases on Held-Out Eval Split vs SAM 2
 worst_eval = sorted(eval_records, key=lambda r: r["final_iou"])[:4]
 fig, axes = plt.subplots(len(worst_eval), 4, figsize=(18, 16))
 for r_idx, rec in enumerate(worst_eval):

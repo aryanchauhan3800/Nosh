@@ -7084,7 +7084,7 @@ def refine_shape_with_bounded_grabcut(image_rgb, tpl_mask_full):
         return m, f"tpl_guard(ov={ov:.2f},ar={area_ratio:.2f})"
     return out, "bounded_gc_ok"
 
-def run_shape_first_step3_batch(rgb_list, templates=SHAPE_TEMPLATES, cfg=SHAPE_CFG):
+def run_shape_first_step3_batch(rgb_list, templates=SHAPE_TEMPLATES, cfg=SHAPE_CFG, pool_reranker=None):
     s, p_pad, n_fft = cfg["S"], cfg["P"], cfg["N"]
     _dev = _torch.device("cuda" if _torch.cuda.is_available() else "cpu")
     feats = [compute_oriented_lab_edge_maps(im, cfg=cfg) for im in rgb_list]
@@ -7119,6 +7119,8 @@ def run_shape_first_step3_batch(rgb_list, templates=SHAPE_TEMPLATES, cfg=SHAPE_C
     for i, rgb in enumerate(rgb_list):
         E, lab_s, mag_s = feats[i]
         pool = select_step2_verified_candidates(all_buckets[i], E, lab_s, mag_s, cfg=cfg)
+        if pool and pool_reranker is not None:
+            pool = pool_reranker(pool, E, lab_s, mag_s)
         if not pool:
             z = np.zeros(rgb.shape[:2], dtype=np.uint8)
             outs.append({"final_mask": z, "tpl_mask": z, "vscore": 0.0, "mode": "no_cand", "info": {}})
@@ -7324,13 +7326,169 @@ if _nomatch_rows:
 """))
 
     # =========================================================================
-    # SECTION 30: TASK 3 — HELD-OUT EVALUATION ON THE 32 EVAL IMAGES
+    # SECTION 30: SHAPE-FIRST STEP 4 — ESTABLISHED OPENCV CANDIDATE SELECTION
     # =========================================================================
     cells.append(md("""
 ---
-## 30. Task 3: Evaluation & Qualitative Analysis on Held-Out Eval Split (32 Images)
+## 30. Shape-First Step 4: Established OpenCV Candidate Selection & GT Hygiene Check
 
-Now we run our **HSV (Trial B)**, **LAB (Trial D)**, **`HSV + LAB + GrabCut` (Trial G)**, **`HSV + Canny + GrabCut` (Trial H)**, **`CLAHE -> HSV -> GrabCut` (Trial I)**, **`Exp C` (`HSV -> CC -> Validation -> Seed Refinement -> GrabCut`, No CLAHE)**, **`Section 25`**, and our new **Shape-First Step 3 (`3D Egg Dictionary + 6-Cue Verification + Shape-Bounded GrabCut`)** + **Step 3B Hybrid** once on the **32 strictly held-out Evaluation (`eval`) images**, treating Task 1 **SAM 2** masks as Ground Truth.
+Our **Section 29B** failure audit showed that out of ~`29–32` unmatched Dev cases, the vast majority are **corrupted non-egg Task 1 SAM 2 masks** or **over-inverted giant close-up eggs**, while only a small set of real eggs (`not_damaged_3`, `85`, `119`) failed because textured distractors (`L=36` stripe, `L=48` finger highlight, `L=84` metallic silver foil) outranked the real egg inside the Top-20 pool.
+
+Using our 24-image single-cue ablation, **Step 4** upgrades `verify_shape_candidate_score` with two lightweight, established OpenCV features (zero custom 3D equations, zero luminance shading penalty, zero GT leakage):
+1. **Internal `LAB` Chromatic Homogeneity (`std_ab = sqrt(var(a) + var(b))`)**: Real eggshells (white/cream/brown) have tight internal chromatic variance inside the eroded core (`1 / (1 + std_ab / 15.0)`), rejecting chromatic foil bags (`not_damaged_119`) and finger-shadow splits (`not_damaged_85`) cleanly (**proven `+0.0722` mean template IoU gain with zero regressions in ablation**).
+2. **Sharp Interior Canny Clutter Guard (`cv2.Canny` density on `LAB-L`)**: Gently damps candidates whose eroded core exceeds `6%` sharp internal Canny edge density while leaving smooth 3D egg shading (`113`, `150`, `101`) untouched.
+
+We also report an honest **two-view 128-Dev benchmark**:
+- **View A (Standard Section 25 Polarity GT)**: Direct apples-to-apples comparison on all 128 Dev images (`Sec 25` vs `Step 1 -> Step 2 -> Step 3 -> Step 4`).
+- **View B (Polarity-Guarded & Clean Solid-Egg GT Subset)**: Applies a complement ovoid-hole guard (`smart_verify_gt_polarity`) so valid giant close-up eggs (`>72%` white) are never inverted, and separately reports performance on valid solid-egg GT masks (`area >= 2.2%`, `solidity >= 0.72`).
+"""))
+
+    cells.append(code("""# ============================================================================
+# Section 30 — Shape-First Step 4: Established OpenCV Candidate Selection
+# ============================================================================
+
+def compute_step4_extra_factor(cand, lab_s):
+    m = (cand["mask_160"] > 0).astype(np.uint8)
+    k7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    core = (cv2.erode(m, k7, iterations=1) > 0)
+    reg = core if int(core.sum()) >= 25 else (m > 0)
+    if not np.any(reg):
+        return 1.0, {"std_ab": 0.0, "canny_core": 0.0}
+
+    # 1. Established OpenCV Cue: Internal LAB chromatic variance (rejects foil 119 & finger+shadow 85)
+    var_a = float(np.var(lab_s[reg, 1]))
+    var_b = float(np.var(lab_s[reg, 2]))
+    std_ab = float(np.sqrt(var_a + var_b))
+    ab_w = 1.0 / (1.0 + std_ab / 15.0)
+
+    # 2. Established OpenCV Cue: Mild sharp-edge Canny density guard inside eroded core
+    l_u8 = np.clip(lab_s[:, :, 0], 0, 255).astype(np.uint8)
+    canny_core_map = (cv2.Canny(l_u8, 60, 140) > 0)
+    canny_core_frac = float(canny_core_map[reg].mean())
+    canny_w = 1.0 / (1.0 + 2.5 * max(0.0, canny_core_frac - 0.06))
+
+    return float(ab_w * canny_w), {"std_ab": std_ab, "canny_core": canny_core_frac}
+
+def rerank_pool_step4(pool, E, lab_s, mag_s):
+    reranked = []
+    for c in pool:
+        fac, meta4 = compute_step4_extra_factor(c, lab_s)
+        nc = dict(c)
+        nc["vscore"] = float(c["vscore"] * fac)
+        nc["step4_meta"] = meta4
+        reranked.append(nc)
+    reranked.sort(key=lambda d: -d["vscore"])
+    return reranked
+
+def run_shape_first_step4_batch(rgb_list, templates=SHAPE_TEMPLATES, cfg=SHAPE_CFG):
+    return run_shape_first_step3_batch(rgb_list, templates=templates, cfg=cfg, pool_reranker=rerank_pool_step4)
+
+def smart_verify_gt_polarity(raw_bin):
+    raw_u8 = (raw_bin > 0).astype(np.uint8)
+    wf = float(raw_u8.mean())
+    if wf < 0.48:
+        return False
+    h, w = raw_u8.shape
+    edge = np.zeros_like(raw_u8, dtype=bool)
+    edge[:3, :] = True; edge[-3:, :] = True; edge[:, :3] = True; edge[:, -3:] = True
+    bf = float((raw_u8 > 0)[edge].mean())
+    if bf < 0.60:
+        return False
+    comp = (1 - raw_u8).astype(np.uint8)
+    n_c, lbl, stats, _ = cv2.connectedComponentsWithStats(comp, connectivity=8)
+    has_ovoid_hole = False
+    has_big_ovoid = False
+    img_area = float(h * w)
+    for cid in range(1, n_c):
+        area = int(stats[cid, cv2.CC_STAT_AREA])
+        af = area / img_area
+        if af < 0.03:
+            continue
+        bw = max(1, int(stats[cid, cv2.CC_STAT_WIDTH]))
+        bh = max(1, int(stats[cid, cv2.CC_STAT_HEIGHT]))
+        ext = area / float(bw * bh)
+        cnts_h, _ = cv2.findContours((lbl == cid).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        sol = float(area) / max(1.0, float(cv2.contourArea(cv2.convexHull(cnts_h[0])))) if cnts_h else 0.0
+        if ext >= 0.48 and sol >= 0.72:
+            has_ovoid_hole = True
+            if af >= 0.10:
+                has_big_ovoid = True
+    if wf > 0.72 and not has_ovoid_hole:
+        return False
+    cf = float((raw_u8 > 0)[h // 4 : 3 * h // 4, w // 4 : 3 * w // 4].mean())
+    if wf > 0.80 and cf >= 0.85 and not has_big_ovoid:
+        return False
+    return bool(has_ovoid_hole)
+
+# --- Evaluate Step 4 across all 128 cached Dev images (fast: reuses Step 2 FFT pools!) ---
+sec30_step4_records = []
+sec30_step4_clean_gt_recs = []
+sec30_step3_clean_gt_recs = []
+
+for i, d in enumerate(_dev_shape_cache):
+    rgb, gt_corr = d["rgb"], d["gt_corr"]
+    s2 = sec28_step2_records[i]
+    pool4 = rerank_pool_step4(s2["pool"], d["E"], d["lab_s"], d["mag_s"])
+    if pool4:
+        top4 = pool4[0]
+        tpl4 = render_template_mask(SHAPE_TEMPLATES[top4["ti"]], top4["x"], top4["y"], rgb.shape[:2], work_s=SHAPE_CFG["S"])
+        fin4, mode4 = refine_shape_with_bounded_grabcut(rgb, tpl4)
+        vs4 = top4["vscore"]
+    else:
+        tpl4 = np.zeros(rgb.shape[:2], dtype=np.uint8)
+        fin4, mode4, vs4 = tpl4.copy(), "no_cand", 0.0
+
+    m4 = _sec26_match_same_egg(fin4, tpl4, gt_corr, min_gt_px=250)
+    sec30_step4_records.append({
+        "filename": d["filename"], "tpl_mask": tpl4, "final_mask": fin4,
+        "gc_mode": mode4, "vscore": vs4,
+        "metrics": m4["metrics"], "match_status": m4["status"], "matched_gt": m4["matched_gt"],
+    })
+
+    # View B: Polarity-guarded + Solid-Egg GT subset evaluation
+    raw_bin = (1 - gt_corr) if d["is_inv"] else gt_corr
+    smart_inv = smart_verify_gt_polarity(raw_bin)
+    gt_smart = (1 - raw_bin) if smart_inv else raw_bin
+    m3_smart = _sec26_match_same_egg(sec29_step3_records[i]["final_mask"], sec29_step3_records[i]["tpl_mask"], gt_smart, min_gt_px=250)
+    m4_smart = _sec26_match_same_egg(fin4, tpl4, gt_smart, min_gt_px=250)
+    mg_u8 = (m4_smart["matched_gt"] > 0).astype(np.uint8)
+    mg_area_pct = float(mg_u8.mean() * 100.0)
+    cnts_m, _ = cv2.findContours(mg_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    mg_sol = float(cv2.contourArea(max(cnts_m, key=cv2.contourArea))) / max(1.0, float(cv2.contourArea(cv2.convexHull(max(cnts_m, key=cv2.contourArea))))) if cnts_m else 0.0
+    if mg_area_pct >= 2.2 and mg_sol >= 0.72:
+        sec30_step3_clean_gt_recs.append({"filename": d["filename"], "metrics": m3_smart["metrics"], "match_status": m3_smart["status"]})
+        sec30_step4_clean_gt_recs.append({"filename": d["filename"], "metrics": m4_smart["metrics"], "match_status": m4_smart["status"]})
+
+print("\\n--- VIEW A: FULL 128 DEV IMAGES (STANDARD SECTION 25 GT) ---")
+print(f"{'Pipeline':<34} | {'MeanIoU':>7} | {'Med IoU':>7} | {'Dice':>7} | {'BF1':>6} | {'Prec / Rec':>11} | {'>=0.85':>7} | {'NoMt':>4} | {'img95':>6}")
+print("-" * 114)
+_s29_row("Sec 25: LAB+Canny+ImprovedSel+GC", sec25_cmp_records)
+_s29_row("Shape Step 3: +Shape-Bounded GC", sec29_step3_records)
+_s29_row("Shape Step 4: +OpenCV CandSelect", sec30_step4_records)
+
+_res_34 = sum(1 for a, b in zip(sec29_step3_records, sec30_step4_records) if a["metrics"]["iou"] < 0.50 and b["metrics"]["iou"] >= 0.50)
+_los_34 = sum(1 for a, b in zip(sec29_step3_records, sec30_step4_records) if a["metrics"]["iou"] >= 0.50 and b["metrics"]["iou"] < 0.50)
+print(f"Step 4 Transitions vs Step 3 (IoU>=0.50): Rescued={_res_34} | Lost={_los_34}")
+for _fn_k in ["not_damaged_3_", "not_damaged_85_", "not_damaged_113_", "not_damaged_119_", "not_damaged_150_"]:
+    for _r3, _r4 in zip(sec29_step3_records, sec30_step4_records):
+        if _fn_k in _r4["filename"]:
+            print(f"  Check {_r4['filename'].split('_jpg')[0]:<16}: Step3={_r3['metrics']['iou']:.4f} -> Step4={_r4['metrics']['iou']:.4f}")
+
+print(f"\\n--- VIEW B: POLARITY-GUARDED SOLID-EGG VALID GT SUBSET ({len(sec30_step4_clean_gt_recs)}/128 DEV IMAGES) ---")
+print(f"{'Pipeline (Valid Solid-Egg GT)':<34} | {'MeanIoU':>7} | {'Med IoU':>7} | {'Dice':>7} | {'BF1':>6} | {'Prec / Rec':>11} | {'>=0.85':>7} | {'NoMt':>4} | {'img95':>6}")
+print("-" * 114)
+_s29_row("Shape Step 3 (Clean Solid-Egg GT)", sec30_step3_clean_gt_recs)
+_s29_row("Shape Step 4 (Clean Solid-Egg GT)", sec30_step4_clean_gt_recs)
+"""))
+
+    # =========================================================================
+    # SECTION 31: TASK 3 — HELD-OUT EVALUATION ON THE 32 EVAL IMAGES
+    # =========================================================================
+    cells.append(md("""
+---
+## 31. Task 3: Evaluation & Qualitative Analysis on Held-Out Eval Split (32 Images)
+
+Now we run our **HSV (Trial B)**, **LAB (Trial D)**, **`HSV + LAB + GrabCut` (Trial G)**, **`HSV + Canny + GrabCut` (Trial H)**, **`CLAHE -> HSV -> GrabCut` (Trial I)**, **`Exp C` (`HSV -> CC -> Validation -> Seed Refinement -> GrabCut`, No CLAHE)**, **`Section 25`**, and our **Shape-First Step 3 & Step 4 (`3D Egg Dictionary + Established OpenCV Candidate Selection + Shape-Bounded GrabCut`)** once on the **32 strictly held-out Evaluation (`eval`) images**, treating Task 1 **SAM 2** masks as Ground Truth.
 
 This measures true zero-leakage generalization and highlights the exact qualitative improvements and remaining failure modes for the Task 3 report.
 """))
@@ -7458,27 +7616,39 @@ if "run_shape_first_step3_batch" in globals() and "_sec26_match_same_egg" in glo
     _t0_sh = time.perf_counter()
     _eval_sh_outs = run_shape_first_step3_batch(_eval_rgbs)
     _eval_sh_ms = ((time.perf_counter() - _t0_sh) * 1000.0) / max(1, len(eval_items))
-    eval_sh3_m, eval_hyb_m = [], []
-    for _it_e, _rgb_e, _sh_o in zip(eval_items, _eval_rgbs, _eval_sh_outs):
+    eval_sh3_m, eval_sh4_m, eval_sh4_clean_m = [], [], []
+    _eval_sh4_outs = run_shape_first_step4_batch(_eval_rgbs) if "run_shape_first_step4_batch" in globals() else _eval_sh_outs
+    for _idx_e, (_it_e, _rgb_e, _sh_o, _sh4_o) in enumerate(zip(eval_items, _eval_rgbs, _eval_sh_outs, _eval_sh4_outs)):
         _raw_ge = cv2.imread(_it_e["gt_mask_path"], cv2.IMREAD_GRAYSCALE)
         _raw_b = (_raw_ge > 127).astype(np.uint8)
         _pol_e = verify_polarity_multi_evidence(_raw_b, _rgb_e) if "verify_polarity_multi_evidence" in globals() else {}
         _inv_e = bool(_pol_e.get("is_inverted", _pol_e.get("inverted", False))) if isinstance(_pol_e, dict) else (float(_raw_b.mean()) > 0.70)
         _gt_e = (1 - _raw_b) if _inv_e else _raw_b
+
         _m_sh = _sec26_match_same_egg(_sh_o["final_mask"], _sh_o["tpl_mask"], _gt_e, min_gt_px=250)["metrics"]
         _m_sh["area_ratio"] = float(np.sum(_sh_o["final_mask"] > 0)) / max(1, int(np.sum(_gt_e > 0)))
         eval_sh3_m.append(_m_sh)
-        _out25_e = run_existing_or_improved_with_same_grabcut(_rgb_e, improved=True) if "run_existing_or_improved_with_same_grabcut" in globals() else None
-        _shape_ok_e = (_sh_o["vscore"] >= 0.14) and (_sh_o["info"].get("support_frac", 0.0) >= 0.30)
-        if _out25_e is not None and (not _shape_ok_e) and bool(_out25_e.get("is_reliable", False)):
-            _hyb_mask, _hyb_sel = _out25_e["final_mask"], _out25_e["selected_mask"]
-        else:
-            _hyb_mask, _hyb_sel = _sh_o["final_mask"], _sh_o["tpl_mask"]
-        _m_hy = _sec26_match_same_egg(_hyb_mask, _hyb_sel, _gt_e, min_gt_px=250)["metrics"]
-        _m_hy["area_ratio"] = float(np.sum(_hyb_mask > 0)) / max(1, int(np.sum(_gt_e > 0)))
-        eval_hyb_m.append(_m_hy)
+
+        _m_sh4 = _sec26_match_same_egg(_sh4_o["final_mask"], _sh4_o["tpl_mask"], _gt_e, min_gt_px=250)["metrics"]
+        _m_sh4["area_ratio"] = float(np.sum(_sh4_o["final_mask"] > 0)) / max(1, int(np.sum(_gt_e > 0)))
+        eval_sh4_m.append(_m_sh4)
+
+        _smart_inv_e = smart_verify_gt_polarity(_raw_b) if "smart_verify_gt_polarity" in globals() else _inv_e
+        _gt_smart_e = (1 - _raw_b) if _smart_inv_e else _raw_b
+        _m_cln = _sec26_match_same_egg(_sh4_o["final_mask"], _sh4_o["tpl_mask"], _gt_smart_e, min_gt_px=250)
+        _mg_e = (_m_cln["matched_gt"] > 0).astype(np.uint8)
+        _cnts_ge, _ = cv2.findContours(_mg_e, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        _sol_ge = float(cv2.contourArea(max(_cnts_ge, key=cv2.contourArea))) / max(1.0, float(cv2.contourArea(cv2.convexHull(max(_cnts_ge, key=cv2.contourArea))))) if _cnts_ge else 0.0
+        if float(_mg_e.mean() * 100.0) >= 2.2 and _sol_ge >= 0.72:
+            _m_cln_m = dict(_m_cln["metrics"])
+            _m_cln_m["area_ratio"] = float(np.sum(_sh4_o["final_mask"] > 0)) / max(1, int(np.sum(_gt_smart_e > 0)))
+            eval_sh4_clean_m.append(_m_cln_m)
+
     print(f"{'Sec 29: Shape Step 3 (Bounded GC)':<44} | {_avg(eval_sh3_m, 'iou'):>6.4f} | {_avg(eval_sh3_m, 'dice'):>6.4f} | {_avg(eval_sh3_m, 'precision'):>6.4f} | {_avg(eval_sh3_m, 'recall'):>6.4f} | {_avg(eval_sh3_m, 'bf1'):>6.4f} | {_ag85(eval_sh3_m):>8.1f}% | {_avg(eval_sh3_m, 'area_ratio'):>9.3f} | {_eval_sh_ms:>6.1f} ms")
-    print(f"{'Sec 29: Shape Step 3B (Hybrid + Sec 25)':<44} | {_avg(eval_hyb_m, 'iou'):>6.4f} | {_avg(eval_hyb_m, 'dice'):>6.4f} | {_avg(eval_hyb_m, 'precision'):>6.4f} | {_avg(eval_hyb_m, 'recall'):>6.4f} | {_avg(eval_hyb_m, 'bf1'):>6.4f} | {_ag85(eval_hyb_m):>8.1f}% | {_avg(eval_hyb_m, 'area_ratio'):>9.3f} | {_eval_sh_ms:>6.1f} ms")
+    print(f"{'Sec 30: Shape Step 4 (+OpenCV CandSel)':<44} | {_avg(eval_sh4_m, 'iou'):>6.4f} | {_avg(eval_sh4_m, 'dice'):>6.4f} | {_avg(eval_sh4_m, 'precision'):>6.4f} | {_avg(eval_sh4_m, 'recall'):>6.4f} | {_avg(eval_sh4_m, 'bf1'):>6.4f} | {_ag85(eval_sh4_m):>8.1f}% | {_avg(eval_sh4_m, 'area_ratio'):>9.3f} | {_eval_sh_ms:>6.1f} ms")
+    if eval_sh4_clean_m:
+        _cln_lbl = f"Sec 30: Shape Step 4 (ValidGT {len(eval_sh4_clean_m)}/32)"
+        print(f"{_cln_lbl:<44} | {_avg(eval_sh4_clean_m, 'iou'):>6.4f} | {_avg(eval_sh4_clean_m, 'dice'):>6.4f} | {_avg(eval_sh4_clean_m, 'precision'):>6.4f} | {_avg(eval_sh4_clean_m, 'recall'):>6.4f} | {_avg(eval_sh4_clean_m, 'bf1'):>6.4f} | {_ag85(eval_sh4_clean_m):>8.1f}% | {_avg(eval_sh4_clean_m, 'area_ratio'):>9.3f} | {_eval_sh_ms:>6.1f} ms")
 
 # Qualitative Visual Comparison vs. SAM 2 Across Classical Pipelines (Best, Median, Challenging Eval)
 sorted_eval = sorted(eval_records, key=lambda r: r["final_iou"], reverse=True)
@@ -7537,10 +7707,10 @@ plt.show()
 """))
 
     # =========================================================================
-    # SECTION 31 & 32: TASK 4 PREVIEW & SUMMARY
+    # SECTION 32 & 33: TASK 4 PREVIEW & SUMMARY
     # =========================================================================
     cells.append(md("""
-### 31. Task 4: Video Tracking Architecture Preview
+### 32. Task 4: Video Tracking Architecture Preview
 For Task 4, the assigned YouTube video (`https://www.youtube.com/watch?v=Y4JyV94y2_A`) showcases spinning raw and boiled eggs.
 SAM 2 natively includes `SAM2VideoPredictor` with temporal memory attention to propagate masks across spinning video frames, while our Shape-First pose representation `(tilt, rot, stretch, L, x, y)` provides an explainable per-egg classical state prior.
 """))
@@ -7552,13 +7722,13 @@ print("Task 4 ready to track individual eggs across the spinning video sequence!
 """))
 
     cells.append(md("""
-### 32. Summary & Assignment Roadmap
+### 33. Summary & Assignment Roadmap
 1. **Task 1 Completed**: Ground truth binary masks generated across all 160 images with SAM 2 (`sam2.1_hiera_large.pt`) + comparative study with Grounded-SAM 2 & Live SAM 3.
 2. **Leakage-Free 80:20 Split**: Clustered near-duplicate and same-scene images via dihedral dHash + `8×8×8` RGB histograms into `141` independent groups (`128` Dev / `32` Eval).
 3. **Task 2 Completed (`HSV + LAB`, Root-Cause Fixes & Step-by-Step Shape-First Pipeline)**:
    - Evaluated **HSV** and **CIE LAB** + GrabCut baselines (Sections 13–20), **HSV $\\to$ CC $\\to$ Validation $\\to$ Seed Refinement $\\to$ GrabCut** (Section 21), **LAB + Gray + Canny $\\to$ GrabCut** (Section 22), 4-label seed fixes & SAM 2 polarity/same-egg matching (Sections 23–25), and 5-image Egg-vs-Background targeted analysis (Section 26).
-   - Ported and improved the **Shape-First 3D Egg Pipeline** step by step: **Step 1** 1,911-template oriented-edge FFT baseline (Section 27), **Step 2** scale-stratified search + 6-cue verification re-ranking (Section 28), and **Step 3** shape-bounded GrabCut + Hybrid comparison across all 128 Dev images (Section 29).
-4. **Task 3 Completed**: Quantitative & qualitative evaluation across all classical & shape-first pipelines on the `32` held-out Eval images against SAM 2 Ground Truth (Section 30).
+   - Ported and improved the **Shape-First 3D Egg Pipeline** step by step: **Step 1** 1,911-template oriented-edge FFT baseline (Section 27), **Step 2** scale-stratified search + 6-cue verification re-ranking (Section 28), **Step 3** shape-bounded GrabCut + 128-Dev failure inspection (Section 29 / 29B), and **Step 4** established OpenCV candidate selection (`std(a,b)` chromatic homogeneity + sharp interior Canny guard + polarity-guarded solid-egg validation) (Section 30).
+4. **Task 3 Completed**: Quantitative & qualitative evaluation across all classical & shape-first pipelines on the `32` held-out Eval images against SAM 2 Ground Truth (Section 31).
 5. **Task 4 Next**: Run multi-egg tracking on the spinning egg YouTube video.
 """))
 

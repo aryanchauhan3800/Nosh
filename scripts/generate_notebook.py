@@ -1420,6 +1420,8 @@ with open(lab_csv, "w", newline="") as f:
     writer.writeheader()
     writer.writerows(lab_records)
 
+lab_by_name = {r["filename"]: r for r in lab_records}
+
 print("\\n--- TASK 2 COMBINED EXPERIMENT LOG: HSV vs. LAB (128 DEV IMAGES vs SAM 2 GT) ---")
 print(f"{'Classical Trial':<46} | {'Mean IoU':>8} | {'Mean Dice':>9} | {'Precision':>9} | {'Recall':>8}")
 print("-" * 91)

@@ -5075,11 +5075,707 @@ plt.show()
 """))
 
     # =========================================================================
-    # SECTION 25: TASK 3 — HELD-OUT EVALUATION ON THE 32 EVAL IMAGES
+    # SECTION 25: FIX SAM 2 EVALUATION, EGG MATCHING & CANDIDATE SELECTION
     # =========================================================================
     cells.append(md("""
 ---
-## 25. Task 3: Evaluation & Qualitative Analysis on Held-Out Eval Split (32 Images)
+## 25. Root-Cause Experiment: Fix SAM 2 Evaluation, Egg Matching & Candidate Selection (Steps 1–6)
+
+Instead of adding new segmentation algorithms or changing GrabCut settings, we isolate and fix the three confirmed root-cause bottlenecks while keeping **Sections 1–24 intact**:
+
+1. **Step 1 — Verify SAM 2 Reference Masks**:
+   - Inspects raw B&W masks + overlays for **`not_damaged_134`**, **`not_damaged_147`**, **`not_damaged_121`**, **`not_damaged_95`** (and across all 128 Dev images), preserving original `sam2_results/masks/` untouched and saving verified/corrected evaluation masks separately to `sam2_corrected_eval_masks/`. Polarity is corrected ONLY when visual multi-evidence topology (`edges_dominated`, border framing, interior ovoid black holes vs. surrounding background) confirms inversion—never from white-pixel percentage alone.
+2. **Step 2 — Match the Same Egg (`NO_MATCH` Handling)**:
+   - Decomposes the corrected SAM 2 reference into individual egg components, matches detected candidates and predictions against each reference egg individually, marks unmatched cases explicitly as **`NO_MATCH`**, and computes IoU/Dice strictly against the **matching egg only**.
+3. **Step 3 — Improve Candidate Selection (Keep Candidate Generation & GrabCut Unchanged)**:
+   - Keeps `extract_lab_gray_canny_candidates`, `generate_corrected_grabcut_seeds`, and all **GrabCut settings** identical, upgrading ONLY candidate scoring (`select_improved_egg_candidate`) along 5 cues: **Egg-like shape**, **Reasonable egg size**, **Candidate position**, **Boundary quality**, and **Shape consistency** (zero GT leakage).
+4. **Step 4 & Step 5 — Preserve `not_damaged_95` & Compare Before vs. After (7 Panels)** on `134`, `147`, `121`, `95`.
+5. **Step 6 — Validate on All 128 Dev Images** (Mean IoU, Mean Dice, Boundary F1, Improved, Regressed, and `NO_MATCH` count).
+"""))
+
+    cells.append(code("""
+# ============================================================================
+# STEP 1 & STEP 2: VERIFY SAM 2 REFERENCE MASKS + SAME-EGG MATCHING PROCESS
+# ============================================================================
+import os, csv, cv2, numpy as np, matplotlib.pyplot as plt
+try:
+    from tqdm.auto import tqdm
+except Exception:
+    def tqdm(x, **kwargs):
+        return x
+
+if "extract_lab_gray_canny_candidates" not in globals() or "generate_corrected_grabcut_seeds" not in globals():
+    raise RuntimeError("Please run Sections 1-23 first so existing candidate generation and seed helpers are loaded.")
+
+CORRECTED_GT_DIR = "sam2_corrected_eval_masks"
+os.makedirs(CORRECTED_GT_DIR, exist_ok=True)
+TARGET_4_SEC25 = ["not_damaged_134", "not_damaged_147", "not_damaged_121", "not_damaged_95"]
+
+
+def verify_polarity_multi_evidence(raw_gt_mask, image_rgb):
+    \"\"\"
+    Step 1: Verify SAM 2 polarity using multi-evidence geometric & photometric cues
+    (border edge dominance, interior ovoid black holes vs wrapping background, lightness).
+    Never inverts from white-pixel percentage alone!
+    \"\"\"
+    h_i, w_i = raw_gt_mask.shape
+    total_px = float(h_i * w_i)
+    white_b = raw_gt_mask > 127
+    black_b = ~white_b
+
+    white_pct = 100.0 * float(np.sum(white_b)) / total_px
+    border = np.zeros((h_i, w_i), dtype=bool)
+    border[:3, :] = True; border[-3:, :] = True
+    border[:, :3] = True; border[:, -3:] = True
+    white_border_frac = float(np.sum(white_b & border)) / float(max(1, int(np.sum(border))))
+
+    edges_dominated = sum([
+        float(np.mean(white_b[:3, :])) > 0.50,
+        float(np.mean(white_b[-3:, :])) > 0.50,
+        float(np.mean(white_b[:, :3])) > 0.50,
+        float(np.mean(white_b[:, -3:])) > 0.50,
+    ])
+
+    # Inspect egg-like ovoid components in WHITE vs BLACK
+    def _best_egg_solidity(mask_b):
+        num_c, lbls, st, _ = cv2.connectedComponentsWithStats(mask_b.astype(np.uint8), connectivity=8)
+        best_sol, ovoid_cnt = 0.0, 0
+        for lbl in range(1, num_c):
+            a = int(st[lbl, cv2.CC_STAT_AREA])
+            afrac = a / total_px
+            if a < 250 or afrac > 0.72:
+                continue
+            m_k = np.where(lbls == lbl, 255, 0).astype(np.uint8)
+            cnts, _ = cv2.findContours(m_k, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if not cnts:
+                continue
+            cnt = max(cnts, key=cv2.contourArea)
+            ha = float(cv2.contourArea(cv2.convexHull(cnt)))
+            sol = float(a) / ha if ha > 0 else 0.0
+            if sol >= 0.72:
+                ovoid_cnt += 1
+            best_sol = max(best_sol, sol)
+        return best_sol, ovoid_cnt
+
+    white_sol, white_ovoids = _best_egg_solidity(white_b)
+    black_sol, black_ovoids = _best_egg_solidity(black_b)
+
+    L_img = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2LAB)[..., 0].astype(np.float32)
+    white_L = float(np.mean(L_img[white_b])) if np.any(white_b) else 0.0
+    black_L = float(np.mean(L_img[black_b])) if np.any(black_b) else 0.0
+
+    # Require BOTH border wrap evidence AND ovoid/photometric structural evidence of background inversion
+    border_wrap_cond = (edges_dominated >= 3) or (white_border_frac >= 0.55)
+    interior_black_egg_cond = (black_ovoids >= 1 and black_sol >= 0.68 and (black_sol > white_sol + 0.05 or black_L > white_L + 8.0))
+    is_inverted = bool(border_wrap_cond and (interior_black_egg_cond or (white_border_frac >= 0.65 and white_ovoids == 0)))
+
+    corrected_gt = np.where(black_b, 255, 0).astype(np.uint8) if is_inverted else np.where(white_b, 255, 0).astype(np.uint8)
+    polarity_text = "INVERTED (Black=Egg -> Fixed)" if is_inverted else "NORMAL (White=Egg)"
+
+    return {
+        "is_inverted": is_inverted,
+        "polarity_text": polarity_text,
+        "corrected_gt": corrected_gt,
+        "white_pct": white_pct,
+        "white_border_frac": white_border_frac,
+        "edges_dominated": edges_dominated,
+        "white_sol": white_sol,
+        "black_sol": black_sol,
+        "black_ovoids": black_ovoids,
+        "white_L": white_L,
+        "black_L": black_L,
+    }
+
+
+def save_and_verify_corrected_eval_masks(items_list):
+    \"\"\"Verify polarity across Dev items and save corrected evaluation masks separately (originals preserved).\"\"\"
+    pol_map = {}
+    for it in items_list:
+        fn = it["filename"]
+        rgb = cv2.cvtColor(cv2.imread(it["image_path"]), cv2.COLOR_BGR2RGB)
+        raw_gt = cv2.imread(it["gt_mask_path"], cv2.IMREAD_GRAYSCALE)
+        res = verify_polarity_multi_evidence(raw_gt, rgb)
+        stem = os.path.splitext(fn)[0]
+        out_p = os.path.join(CORRECTED_GT_DIR, f"{stem}_corrected_eval_gt.png")
+        cv2.imwrite(out_p, res["corrected_gt"])
+        pol_map[fn] = {
+            "raw_gt_path": it["gt_mask_path"],
+            "corrected_gt_path": out_p,
+            **{k: v for k, v in res.items() if k != "corrected_gt"},
+        }
+    return pol_map
+
+
+dev_polarity_map = save_and_verify_corrected_eval_masks(dev_items)
+inv_dev_files = [fn for fn, info in dev_polarity_map.items() if info["is_inverted"]]
+print(f"Step 1 Complete: Saved {len(dev_polarity_map)} evaluation masks to '{CORRECTED_GT_DIR}/' (Originals untouched).")
+print(f"Detected polarity inversions across 128 Dev masks: {len(inv_dev_files)}/128 -> {[f.split('_jpg')[0] for f in inv_dev_files]}")
+
+# Visual inspection for the 4 target images (Step 1)
+fig, axes = plt.subplots(len(TARGET_4_SEC25), 5, figsize=(24, 4.1 * len(TARGET_4_SEC25)))
+if len(TARGET_4_SEC25) == 1:
+    axes = axes[np.newaxis, :]
+
+for r_idx, pref in enumerate(TARGET_4_SEC25):
+    it = next((x for x in dev_items if x["filename"].startswith(pref + "_")), None)
+    if it is None:
+        continue
+    fn = it["filename"]
+    rgb = cv2.cvtColor(cv2.imread(it["image_path"]), cv2.COLOR_BGR2RGB)
+    raw_gt = cv2.imread(it["gt_mask_path"], cv2.IMREAD_GRAYSCALE)
+    corr_gt = cv2.imread(dev_polarity_map[fn]["corrected_gt_path"], cv2.IMREAD_GRAYSCALE)
+    pinfo = dev_polarity_map[fn]
+    black_view = np.where(raw_gt <= 127, 255, 0).astype(np.uint8)
+
+    print(
+        f"  [{pref}] {pinfo['polarity_text']} | White={pinfo['white_pct']:.1f}% | "
+        f"BordEdges={pinfo['edges_dominated']}/4 ({pinfo['white_border_frac']*100:.0f}%) | "
+        f"WhiteSol={pinfo['white_sol']:.2f} vs BlackSol={pinfo['black_sol']:.2f} | "
+        f"L*(W/B)={pinfo['white_L']:.0f}/{pinfo['black_L']:.0f}"
+    )
+
+    axes[r_idx, 0].imshow(rgb); axes[r_idx, 0].set_title(f"{pref}\\n1. Original Image", fontsize=8.8, fontweight="bold"); axes[r_idx, 0].axis("off")
+    axes[r_idx, 1].imshow(raw_gt, cmap="gray", vmin=0, vmax=255); axes[r_idx, 1].set_title(f"2. Raw SAM2 Mask (B&W)\\nWhite={pinfo['white_pct']:.1f}% Bord={pinfo['edges_dominated']}/4", fontsize=8.5, color=("crimson" if pinfo["is_inverted"] else "darkgreen"), fontweight="bold"); axes[r_idx, 1].axis("off")
+    axes[r_idx, 2].imshow(create_egg_overlay(rgb, raw_gt, color=(255, 220, 0))); axes[r_idx, 2].set_title(f"3. Raw White Overlay\\n{pinfo['polarity_text']}", fontsize=8.5, fontweight="bold"); axes[r_idx, 2].axis("off")
+    axes[r_idx, 3].imshow(create_egg_overlay(rgb, black_view, color=(0, 200, 255))); axes[r_idx, 3].set_title(f"4. Raw Black Region\\nBlackSol={pinfo['black_sol']:.2f}", fontsize=8.5, color="darkcyan", fontweight="bold"); axes[r_idx, 3].axis("off")
+    axes[r_idx, 4].imshow(corr_gt, cmap="gray", vmin=0, vmax=255); axes[r_idx, 4].set_title(f"5. Saved Eval GT (B&W)\\n{'Corrected (255-raw)' if pinfo['is_inverted'] else 'Original Kept'}", fontsize=8.5, color="navy", fontweight="bold"); axes[r_idx, 4].axis("off")
+
+plt.suptitle("Section 25 (Step 1): Raw SAM 2 Mask Polarity Verification & Separate Corrected Eval Masks", fontsize=14, fontweight="bold")
+plt.tight_layout()
+plt.show()
+
+
+def match_prediction_to_reference_egg(pred_mask, selected_mask, gt_corrected_mask, min_gt_px=250):
+    \"\"\"
+    Step 2: Identify individual egg regions in corrected SAM 2 mask and compute
+    IoU, Dice, Precision, Recall, Boundary F1 strictly against the matching egg only.
+    Returns `NO_MATCH` if no reliable correspondence exists.
+    \"\"\"
+    h_i, w_i = gt_corrected_mask.shape
+    img_diag = float(np.hypot(h_i, w_i))
+    gt_b = gt_corrected_mask > 127
+    num_gt, gt_lbls, gt_st, gt_cents = cv2.connectedComponentsWithStats(gt_b.astype(np.uint8), connectivity=8)
+
+    gt_eggs = []
+    for i in range(1, num_gt):
+        area_i = int(gt_st[i, cv2.CC_STAT_AREA])
+        if area_i < min_gt_px:
+            continue
+        gt_eggs.append({
+            "gt_id": len(gt_eggs) + 1,
+            "area": area_i,
+            "centroid": (float(gt_cents[i][0]), float(gt_cents[i][1])),
+            "mask": np.where(gt_lbls == i, 255, 0).astype(np.uint8),
+        })
+
+    n_gt_eggs = len(gt_eggs)
+    pr_b = pred_mask > 0
+    sel_b = selected_mask > 0
+    if n_gt_eggs == 0 or (not np.any(pr_b) and not np.any(sel_b)):
+        return {
+            "matched": False,
+            "match_status": "NO_MATCH",
+            "n_gt_eggs": n_gt_eggs,
+            "matched_gt_id": None,
+            "matched_gt_mask": np.zeros((h_i, w_i), dtype=np.uint8),
+            "iou": 0.0,
+            "dice": 0.0,
+            "precision": 0.0,
+            "recall": 0.0,
+            "bf1": 0.0,
+            "cent_dist": 1.0,
+        }
+
+    ref_b = pr_b if np.any(pr_b) else sel_b
+    M_p = cv2.moments(ref_b.astype(np.uint8))
+    px, py = (M_p["m10"] / M_p["m00"], M_p["m01"] / M_p["m00"]) if M_p["m00"] > 0 else (w_i / 2.0, h_i / 2.0)
+
+    best_egg, best_rank_score = None, -1e9
+    best_stats = None
+    for ge in gt_eggs:
+        gm_b = ge["mask"] > 0
+        pred_iou = compute_seg_metrics(pred_mask, ge["mask"])["iou"]
+        sel_iou = compute_seg_metrics(selected_mask, ge["mask"])["iou"]
+        inter_px = int(np.sum(ref_b & gm_b))
+        overlap_coeff = float(inter_px) / float(max(1, min(int(np.sum(ref_b)), ge["area"])))
+        cdist = float(np.hypot(px - ge["centroid"][0], py - ge["centroid"][1])) / max(1.0, img_diag)
+        rank_sc = 0.55 * max(pred_iou, sel_iou) + 0.45 * overlap_coeff - 0.50 * cdist
+        if rank_sc > best_rank_score:
+            best_rank_score = rank_sc
+            best_egg = ge
+            best_stats = (pred_iou, sel_iou, overlap_coeff, cdist)
+
+    pred_iou, sel_iou, overlap_coeff, cdist = best_stats
+    # Reliable match gate: requires spatial centroid agreement and actual overlap with the same egg
+    is_matched = bool(((max(pred_iou, sel_iou) >= 0.15) or (overlap_coeff >= 0.25)) and (cdist <= 0.22))
+    if not is_matched:
+        return {
+            "matched": False,
+            "match_status": "NO_MATCH",
+            "n_gt_eggs": n_gt_eggs,
+            "matched_gt_id": None,
+            "matched_gt_mask": np.zeros((h_i, w_i), dtype=np.uint8),
+            "iou": 0.0,
+            "dice": 0.0,
+            "precision": 0.0,
+            "recall": 0.0,
+            "bf1": 0.0,
+            "cent_dist": cdist,
+        }
+
+    m_only = compute_seg_metrics(pred_mask, best_egg["mask"])
+    bf1_only = compute_boundary_f1(pred_mask, best_egg["mask"], tol=3)
+    return {
+        "matched": True,
+        "match_status": f"MATCHED_EGG_{best_egg['gt_id']}/{n_gt_eggs}",
+        "n_gt_eggs": n_gt_eggs,
+        "matched_gt_id": best_egg["gt_id"],
+        "matched_gt_mask": best_egg["mask"],
+        "iou": float(m_only["iou"]),
+        "dice": float(m_only["dice"]),
+        "precision": float(m_only["precision"]),
+        "recall": float(m_only["recall"]),
+        "bf1": float(bf1_only),
+        "cent_dist": cdist,
+    }
+"""))
+
+    cells.append(code("""
+# ============================================================================
+# STEP 3, 4 & 5: IMPROVED CANDIDATE SELECTION (SAME GENERATOR + UNCHANGED GRABCUT)
+# & BEFORE/AFTER 4-IMAGE COMPARISON
+# ============================================================================
+IMP_SEL_CFG = {
+    **FIXED_SEED_CFG,
+    # Weight the 5 candidate-selection cues explicitly requested in Step 3 (NO GT usage!)
+    "w_egg_shape": 0.28,       # Ellipse fit IoU + Ramanujan perimeter match + aspect ratio + non-rect
+    "w_egg_size": 0.14,        # Reasonable egg area plateau [1.8%, 52%] (penalizes giant slabs & tiny specks)
+    "w_position": 0.22,        # Meaningful center preference + multi-border frame hugging penalty
+    "w_boundary": 0.20,        # Sobel boundary gradient + Canny rim alignment + surround dE contrast
+    "w_consistency": 0.16,     # Solidity + smooth convex-hull perimeter + LAB uniformity & non-green
+    "size_opt_min": 0.018,
+    "size_opt_max": 0.52,
+    "perim_smooth_floor": 0.72,
+    "grad_norm_ref": 30.0,
+}
+
+
+def select_improved_egg_candidate(image_rgb, feat_bundle, cfg=None):
+    \"\"\"
+    Step 3 Improved Candidate Selection (keeps `extract_lab_gray_canny_candidates` identical!):
+    Scores each extracted candidate using:
+      1. Egg-like shape (ellipse IoU, Ramanujan ellipse perimeter consistency, aspect bell, non-rectangular)
+      2. Reasonable egg size (favors [1.8%, 52%] while rejecting tiny fragments & background slabs)
+      3. Candidate position (stronger centrality prior + multi-border slab guard)
+      4. Boundary quality (Sobel rim gradient + Canny alignment + outer ring LAB dE contrast)
+      5. Shape consistency (solidity + hull smoothness + LAB interior uniformity + non-green a*)
+    \"\"\"
+    c = IMP_SEL_CFG if cfg is None else cfg
+    h_img, w_img = image_rgb.shape[:2]
+    img_diag = float(np.hypot(h_img, w_img))
+    candidates = feat_bundle["candidates"]
+    if not candidates:
+        return [], np.zeros((h_img, w_img), dtype=np.uint8), True, 0.0
+
+    lab_f = feat_bundle["lab_f"]
+    L_ch, a_ch, b_ch = lab_f[..., 0], lab_f[..., 1], lab_f[..., 2]
+    gx = cv2.Sobel(L_ch, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(L_ch, cv2.CV_32F, 0, 1, ksize=3)
+    grad_mag = np.sqrt(gx ** 2 + gy ** 2)
+    canny_tol = cv2.dilate(feat_bundle["canny_edges"], cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (c["canny_support_tol_k"], c["canny_support_tol_k"]))) > 0
+
+    border_band = np.zeros((h_img, w_img), dtype=bool)
+    border_band[:3, :] = True; border_band[-3:, :] = True
+    border_band[:, :3] = True; border_band[:, -3:] = True
+
+    k_ring = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (c["surround_dilate_k"], c["surround_dilate_k"]))
+    k_rim = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+
+    scored = []
+    for cand in candidates:
+        m = cand["mask"]
+        m_b = m > 0
+        area = cand["area"]
+        area_frac = cand["area_frac"]
+
+        # 2. Reasonable egg size (tapers both tiny noise <1.8% and sprawling background slabs >52%)
+        if area_frac < c["size_opt_min"]:
+            size_score = max(0.05, area_frac / c["size_opt_min"])
+        elif area_frac <= c["size_opt_max"]:
+            size_score = 1.0
+        else:
+            size_score = max(0.15, 1.0 - (area_frac - c["size_opt_max"]) / 0.35)
+
+        cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not cnts:
+            continue
+        cnt = max(cnts, key=cv2.contourArea)
+        cand_perim = max(1.0, float(cv2.arcLength(cnt, True)))
+        hull = cv2.convexHull(cnt)
+        hull_area = max(1.0, float(cv2.contourArea(hull)))
+        hull_perim = max(1.0, float(cv2.arcLength(hull, True)))
+        solidity = float(area) / hull_area
+        hull_smoothness = min(1.0, hull_perim / cand_perim)
+
+        # 1. Egg-like shape (Ellipse fit IoU + Ramanujan perimeter match + AR bell + rectangularity guard)
+        ellipse_mask = np.zeros((h_img, w_img), dtype=np.uint8)
+        rect = cv2.minAreaRect(cnt)
+        rw, rh = max(1.0, rect[1][0]), max(1.0, rect[1][1])
+        rect_extent = float(area) / max(1.0, rw * rh)
+
+        if len(cnt) >= 5:
+            ell = cv2.fitEllipse(cnt)
+            (_, _), (ax1, ax2), _ = ell
+            minor_ax, major_ax = max(1.0, min(ax1, ax2)), max(1.0, max(ax1, ax2))
+            aspect_ratio = major_ax / minor_ax
+            try:
+                cv2.ellipse(ellipse_mask, ell, 255, thickness=-1)
+            except Exception:
+                ellipse_mask = m.copy()
+        else:
+            minor_ax, major_ax = min(rw, rh), max(rw, rh)
+            aspect_ratio = major_ax / minor_ax
+            cv2.drawContours(ellipse_mask, [np.int32(cv2.boxPoints(rect))], 0, 255, thickness=-1)
+
+        ell_b = ellipse_mask > 0
+        ellipse_iou = float(np.sum(m_b & ell_b)) / max(1.0, float(np.sum(m_b | ell_b)))
+        # Ramanujan ellipse perimeter check penalizes bumpy/zigzag shapes even if bounding fit matches
+        a_semi, b_semi = 0.5 * major_ax, 0.5 * minor_ax
+        ell_perim = float(np.pi * (3.0 * (a_semi + b_semi) - np.sqrt(max(1e-6, (3.0 * a_semi + b_semi) * (a_semi + 3.0 * b_semi)))))
+        perim_match = min(cand_perim, ell_perim) / max(cand_perim, ell_perim)
+        ar_score = float(np.exp(-((aspect_ratio - c["ar_ideal"]) / c["ar_sigma"]) ** 2))
+        if aspect_ratio > c["ar_max_soft"]:
+            ar_score *= 0.50
+        rect_guard = 0.72 if (rect_extent > 0.89 and ellipse_iou < 0.80) else 1.0
+        egg_shape_score = float((0.45 * ellipse_iou + 0.30 * perim_match + 0.25 * ar_score) * rect_guard)
+
+        # 3. Candidate position (meaningful center preference + penalize candidates anchored along 2+ frame sides)
+        cx, cy = cand["centroid"]
+        center_dist = np.hypot(cx - w_img / 2.0, cy - h_img / 2.0) / max(1.0, np.hypot(w_img / 2.0, h_img / 2.0))
+        center_score = float(0.40 + 0.60 * max(0.0, 1.0 - center_dist))
+
+        rim_b = m_b & (cv2.erode(m, k_rim) == 0)
+        perim_n = max(1, int(np.sum(rim_b)))
+        border_perim_frac = float(np.sum(rim_b & border_band)) / float(perim_n)
+        sides_touched = sum([
+            np.any(m_b[:3, :]), np.any(m_b[-3:, :]), np.any(m_b[:, :3]), np.any(m_b[:, -3:])
+        ])
+        border_pen = max(0.15, 1.0 - max(0.0, border_perim_frac - 0.28) / 0.50) * (0.82 if sides_touched >= 2 else 1.0)
+        position_score = float(0.65 * center_score + 0.35 * border_pen)
+
+        # 4. Boundary quality (Canny alignment + Sobel edge strength + LAB outer contrast)
+        edge_overlap = float(np.sum(rim_b & canny_tol)) / float(perim_n)
+        canny_sc = min(1.0, edge_overlap / c["canny_support_scale"])
+        rim_grad = float(np.median(grad_mag[rim_b])) if np.any(rim_b) else 0.0
+        grad_sc = min(1.0, rim_grad / c["grad_norm_ref"])
+
+        mean_L = float(np.mean(L_ch[m_b]))
+        mean_a = float(np.mean(a_ch[m_b]))
+        mean_b = float(np.mean(b_ch[m_b]))
+        ring_b = (cv2.dilate(m, k_ring) > 0) & (~m_b)
+        if np.any(ring_b):
+            rL, ra, rb = float(np.mean(L_ch[ring_b])), float(np.mean(a_ch[ring_b])), float(np.mean(b_ch[ring_b]))
+            surround_dE = float(np.sqrt((mean_L - rL) ** 2 + 0.7 * (mean_a - ra) ** 2 + 0.7 * (mean_b - rb) ** 2))
+        else:
+            surround_dE = 0.0
+        surround_sc = min(1.0, surround_dE / c["surround_dE_scale"])
+        boundary_score = float(0.35 * canny_sc + 0.30 * grad_sc + 0.35 * surround_sc)
+
+        # 5. Shape & colour consistency (solidity + perimeter smoothness + LAB uniformity + non-green)
+        std_L = float(np.std(L_ch[m_b]))
+        uniform_sc = float(np.exp(-std_L / c["std_L_scale"]))
+        non_green = 1.0 if mean_a >= c["green_a_min"] else 0.15
+        consistency_score = float(non_green * (0.45 * solidity + 0.30 * hull_smoothness + 0.25 * uniform_sc))
+
+        raw_score = (
+            c["w_egg_shape"] * egg_shape_score
+            + c["w_egg_size"] * size_score
+            + c["w_position"] * position_score
+            + c["w_boundary"] * boundary_score
+            + c["w_consistency"] * consistency_score
+        )
+        # Guard against large background slabs wrapping multiple borders with poor ellipse fit
+        slab_guard = 0.45 if (sides_touched >= 2 and border_perim_frac > 0.55 and ellipse_iou < 0.62) else 1.0
+        total_score = float(raw_score * slab_guard)
+
+        scored.append({
+            **cand,
+            "score": total_score,
+            "shape_score": egg_shape_score,
+            "edge_score": canny_sc,
+            "ellipse_iou": ellipse_iou,
+            "solidity": solidity,
+            "aspect_ratio": aspect_ratio,
+            "surround_dE": surround_dE,
+            "border_perim_frac": border_perim_frac,
+            "mean_lab": np.array([mean_L, mean_a, mean_b], dtype=np.float32),
+        })
+
+    if not scored:
+        return [], np.zeros((h_img, w_img), dtype=np.uint8), True, 0.0
+
+    scored.sort(key=lambda r: r["score"], reverse=True)
+    best = scored[0]
+    best_score = float(best["score"])
+    is_uncertain = best_score < c["rel_min_score"]
+
+    selected_mask = np.zeros((h_img, w_img), dtype=np.uint8)
+    selected_list = [best]
+    selected_mask[best["mask"] > 0] = 255
+
+    # Preserve cohesive occluded halves of the SAME egg (without merging separate distant eggs)
+    if best_score >= c["min_candidate_score"]:
+        bx, by, bw, bh = best["bbox"]
+        for cand in scored[1:]:
+            if cand["score"] < c["fragment_keep_thresh"]:
+                continue
+            cx2, cy2, bw2, bh2 = cand["bbox"]
+            gap_x = max(0, max(bx, cx2) - min(bx + bw, cx2 + bw2))
+            gap_y = max(0, max(by, cy2) - min(by + bh, cy2 + bh2))
+            box_gap = float(np.hypot(gap_x, gap_y))
+            color_dE = float(np.linalg.norm(best["mean_lab"] - cand["mean_lab"]))
+            if box_gap <= c["fragment_dist_frac"] * img_diag and color_dE <= c["fragment_color_de_max"]:
+                test_union = cv2.bitwise_or(selected_mask, cand["mask"])
+                t_cnts, _ = cv2.findContours(test_union, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                all_pts = np.vstack(t_cnts) if t_cnts else None
+                if all_pts is not None and len(all_pts) >= 5:
+                    rect_u = cv2.minAreaRect(all_pts)
+                    rw_u, rh_u = max(1.0, rect_u[1][0]), max(1.0, rect_u[1][1])
+                    if max(rw_u, rh_u) / min(rw_u, rh_u) <= c["max_combined_ar"]:
+                        selected_mask = test_union
+                        selected_list.append(cand)
+
+    sel_lbls = {s["label"] for s in selected_list}
+    for cand in scored:
+        cand["selected"] = cand["label"] in sel_lbls
+
+    return scored, selected_mask, is_uncertain, best_score
+
+
+def run_existing_or_improved_with_same_grabcut(image_rgb, feat_bundle=None, improved=False):
+    \"\"\"
+    Runs identical candidate extraction, identical Step-3 seed generation, and
+    identical unchanged GrabCut settings, toggling ONLY candidate selection (`Before` vs `After`).
+    \"\"\"
+    fb = extract_lab_gray_canny_candidates(image_rgb) if feat_bundle is None else feat_bundle
+    if improved:
+        scored, sel_mask, _, best_sc = select_improved_egg_candidate(image_rgb, fb)
+    else:
+        scored, sel_mask, _, best_sc = select_and_validate_egg_candidate(image_rgb, fb)
+
+    is_rel, rel_reason = assess_candidate_reliability(scored, sel_mask, fb)
+    gc_init, cand_filled = generate_corrected_grabcut_seeds(sel_mask, is_reliable=is_rel)
+    if "run_grabcut_with_original_rgb" in globals():
+        final_mask = run_grabcut_with_original_rgb(image_rgb, gc_init, cand_filled, cfg=FIXED_SEED_CFG)
+    else:
+        gc_work = gc_init.copy()
+        if np.any((gc_work == cv2.GC_FGD) | (gc_work == cv2.GC_PR_FGD)) and np.any((gc_work == cv2.GC_BGD) | (gc_work == cv2.GC_PR_BGD)):
+            bgd_m, fgd_m = np.zeros((1, 65), np.float64), np.zeros((1, 65), np.float64)
+            try:
+                cv2.grabCut(cv2.cvtColor(image_rgb, cv2.COLOR_RGB2BGR), gc_work, None, bgd_m, fgd_m, FIXED_SEED_CFG["grabcut_iters"], cv2.GC_INIT_WITH_MASK)
+                raw_gc = np.where((gc_work == cv2.GC_FGD) | (gc_work == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
+            except Exception:
+                raw_gc = cand_filled.copy()
+        else:
+            raw_gc = cand_filled.copy()
+        final_mask = cv2.morphologyEx(_fill_internal_holes(raw_gc), cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (FIXED_SEED_CFG["post_close_k"], FIXED_SEED_CFG["post_close_k"])))
+
+    h_i, w_i = image_rgb.shape[:2]
+    cand_labels = np.zeros((h_i, w_i), dtype=np.int32)
+    for cd in scored:
+        cand_labels[cd["mask"] > 0] = cd["label"]
+
+    sel_ids = [cd["label"] for cd in scored if cd.get("selected", False)]
+    return {
+        "final_mask": final_mask,
+        "cand_labels": cand_labels,
+        "candidates": scored,
+        "selected_mask": cand_filled,
+        "selected_ids": sel_ids,
+        "gc_trimap": gc_init.copy(),
+        "is_reliable": is_rel,
+        "rel_reason": rel_reason,
+        "best_score": best_sc,
+    }
+
+
+# STEP 4 & 5 REPORT ON THE 4 IMAGES (134, 147, 121, 95)
+print("\\n=== STEP 4 & 5: BEFORE vs AFTER CANDIDATE SELECTION (MATCHED-EGG EVAL & UNCHANGED GRABCUT) ===")
+print(
+    f"{'Image':<16} | {'Polarity':<18} | {'GT_Eggs':>7} | {'Arm':<8} | {'SelCand':<10} | "
+    f"{'MatchStatus':<15} | {'IoU':>6} | {'Dice':>6} | {'Prec':>6} | {'Rec':>6}"
+)
+print("-" * 124)
+
+sec25_4rows = []
+for pref in TARGET_4_SEC25:
+    it = next((x for x in dev_items if x["filename"].startswith(pref + "_")), None)
+    if it is None:
+        continue
+    fn = it["filename"]
+    rgb = cv2.cvtColor(cv2.imread(it["image_path"]), cv2.COLOR_BGR2RGB)
+    corr_gt = cv2.imread(dev_polarity_map[fn]["corrected_gt_path"], cv2.IMREAD_GRAYSCALE)
+    pol_lbl = "INVERTED->FIXED" if dev_polarity_map[fn]["is_inverted"] else "NORMAL (W=Egg)"
+
+    fb = extract_lab_gray_canny_candidates(rgb)
+    r_before = run_existing_or_improved_with_same_grabcut(rgb, feat_bundle=fb, improved=False)
+    r_after = run_existing_or_improved_with_same_grabcut(rgb, feat_bundle=fb, improved=True)
+
+    m_bef = match_prediction_to_reference_egg(r_before["final_mask"], r_before["selected_mask"], corr_gt)
+    m_aft = match_prediction_to_reference_egg(r_after["final_mask"], r_after["selected_mask"], corr_gt)
+
+    for arm_lbl, r_obj, m_obj in [("Before", r_before, m_bef), ("After", r_after, m_aft)]:
+        sel_txt = ",".join(str(x) for x in r_obj["selected_ids"]) if r_obj["selected_ids"] else "None"
+        print(
+            f"{pref:<16} | {pol_lbl:<18} | {m_obj['n_gt_eggs']:>7} | {arm_lbl:<8} | Cand#{sel_txt:<5} | "
+            f"{m_obj['match_status']:<15} | {m_obj['iou']:>6.4f} | {m_obj['dice']:>6.4f} | "
+            f"{m_obj['precision']:>6.4f} | {m_obj['recall']:>6.4f}"
+        )
+    print("-" * 124)
+
+    sec25_4rows.append({
+        "prefix": pref,
+        "rgb": rgb,
+        "corr_gt": corr_gt,
+        "pol_lbl": pol_lbl,
+        "r_before": r_before,
+        "m_before": m_bef,
+        "r_after": r_after,
+        "m_after": m_aft,
+    })
+
+if "_colorize_cc_map" not in globals():
+    def _colorize_cc_map(cc_labels, candidates):
+        palette = [[230, 25, 75], [60, 180, 75], [255, 225, 25], [0, 130, 200], [245, 130, 48], [145, 30, 180], [70, 240, 240], [240, 50, 230]]
+        vis = np.zeros((*cc_labels.shape, 3), dtype=np.uint8)
+        for idx, c in enumerate(candidates):
+            vis[cc_labels == c["label"]] = palette[idx % len(palette)]
+        return vis
+
+def _plot_sec25_7panel(rows, which_key, match_key, title_str):
+    fig, axes = plt.subplots(len(rows), 7, figsize=(28, 4.1 * len(rows)))
+    if len(rows) == 1:
+        axes = axes[np.newaxis, :]
+    for r_idx, row in enumerate(rows):
+        res = row[which_key]
+        m = row[match_key]
+        cc_vis = _colorize_cc_map(res["cand_labels"], res["candidates"])
+        cand_vis = np.zeros_like(row["rgb"])
+        cand_vis[res["cand_labels"] > 0] = [90, 90, 90]
+        cand_vis[res["selected_mask"] > 0] = [0, 230, 120]
+        ov_fin = create_egg_overlay(row["rgb"], res["final_mask"], color=(255, 0, 0))
+
+        axes[r_idx, 0].imshow(row["rgb"]); axes[r_idx, 0].set_title(f"{row['prefix']}\\n1. Original ({row['pol_lbl']})", fontsize=8.5, fontweight="bold"); axes[r_idx, 0].axis("off")
+        axes[r_idx, 1].imshow(row["corr_gt"], cmap="gray"); axes[r_idx, 1].set_title(f"2. Corrected SAM2 GT\\nEggs={m['n_gt_eggs']}", fontsize=8.5, color="darkcyan", fontweight="bold"); axes[r_idx, 1].axis("off")
+        axes[r_idx, 2].imshow(cc_vis); axes[r_idx, 2].set_title(f"3. All Candidates\\nN={len(res['candidates'])}", fontsize=8.5, fontweight="bold"); axes[r_idx, 2].axis("off")
+        axes[r_idx, 3].imshow(cand_vis); axes[r_idx, 3].set_title(f"4. Selected Cand#{','.join(map(str, res['selected_ids']))}\\nScore={res['best_score']:.2f}", fontsize=8.5, color="darkgreen", fontweight="bold"); axes[r_idx, 3].axis("off")
+        axes[r_idx, 4].imshow(res["final_mask"], cmap="gray"); axes[r_idx, 4].set_title(f"5. GrabCut Mask\\nIoU={m['iou']:.3f} Dice={m['dice']:.3f}", fontsize=8.5, color="purple", fontweight="bold"); axes[r_idx, 4].axis("off")
+        axes[r_idx, 5].imshow(m["matched_gt_mask"], cmap="gray"); axes[r_idx, 5].set_title(f"6. Matched Ref Egg\\n{m['match_status']}", fontsize=8.5, color="navy", fontweight="bold"); axes[r_idx, 5].axis("off")
+        axes[r_idx, 6].imshow(ov_fin); axes[r_idx, 6].set_title(f"7. Final Overlay\\nPrec={m['precision']:.2f} Rec={m['recall']:.2f}", fontsize=8.5, color="darkred", fontweight="bold"); axes[r_idx, 6].axis("off")
+
+    plt.suptitle(title_str, fontsize=14, fontweight="bold")
+    plt.tight_layout()
+    plt.show()
+
+_plot_sec25_7panel(sec25_4rows, "r_before", "m_before", "Section 25 (Step 5 — BEFORE): Existing Candidate Selection vs. Matched SAM 2 Egg")
+_plot_sec25_7panel(sec25_4rows, "r_after",  "m_after",  "Section 25 (Step 5 — AFTER): Improved Candidate Selection vs. Matched SAM 2 Egg")
+"""))
+
+    cells.append(code("""
+# ============================================================================
+# STEP 6: VALIDATE EXISTING vs IMPROVED CANDIDATE SELECTION ON ALL 128 DEV IMAGES
+# ============================================================================
+sec25_dev_records = []
+m_full_bef, m_full_aft = [], []
+m_match_bef, m_match_aft = [], []
+
+for item in tqdm(dev_items, desc="Section 25 Step 6: Validating All 128 Dev Images"):
+    fn = item["filename"]
+    rgb = cv2.cvtColor(cv2.imread(item["image_path"]), cv2.COLOR_BGR2RGB)
+    corr_gt = cv2.imread(dev_polarity_map[fn]["corrected_gt_path"], cv2.IMREAD_GRAYSCALE)
+
+    fb = extract_lab_gray_canny_candidates(rgb)
+    rb = run_existing_or_improved_with_same_grabcut(rgb, feat_bundle=fb, improved=False)
+    ra = run_existing_or_improved_with_same_grabcut(rgb, feat_bundle=fb, improved=True)
+
+    # Full corrected GT metrics
+    fb_m = compute_seg_metrics(rb["final_mask"], corr_gt); fb_m["bf1"] = compute_boundary_f1(rb["final_mask"], corr_gt, tol=3)
+    fa_m = compute_seg_metrics(ra["final_mask"], corr_gt); fa_m["bf1"] = compute_boundary_f1(ra["final_mask"], corr_gt, tol=3)
+    m_full_bef.append(fb_m); m_full_aft.append(fa_m)
+
+    # Same-egg matched GT metrics (marking unmatched as NO_MATCH)
+    mb_e = match_prediction_to_reference_egg(rb["final_mask"], rb["selected_mask"], corr_gt)
+    ma_e = match_prediction_to_reference_egg(ra["final_mask"], ra["selected_mask"], corr_gt)
+    m_match_bef.append(mb_e); m_match_aft.append(ma_e)
+
+    sec25_dev_records.append({
+        "filename": fn,
+        "polarity_inverted": dev_polarity_map[fn]["is_inverted"],
+        "n_gt_eggs": ma_e["n_gt_eggs"],
+        "bef_match_status": mb_e["match_status"],
+        "aft_match_status": ma_e["match_status"],
+        "bef_matched_iou": round(mb_e["iou"], 4),
+        "aft_matched_iou": round(ma_e["iou"], 4),
+        "bef_matched_dice": round(mb_e["dice"], 4),
+        "aft_matched_dice": round(ma_e["dice"], 4),
+        "bef_matched_bf1": round(mb_e["bf1"], 4),
+        "aft_matched_bf1": round(ma_e["bf1"], 4),
+        "bef_full_iou": round(fb_m["iou"], 4),
+        "aft_full_iou": round(fa_m["iou"], 4),
+        "delta_matched_iou": round(ma_e["iou"] - mb_e["iou"], 4),
+    })
+
+sec25_csv = os.path.join(CORRECTED_GT_DIR, "section25_128dev_matched_eval.csv")
+with open(sec25_csv, "w", newline="") as f:
+    writer = csv.DictWriter(f, fieldnames=list(sec25_dev_records[0].keys()))
+    writer.writeheader()
+    writer.writerows(sec25_dev_records)
+
+nomatch_bef = sum(1 for x in m_match_bef if not x["matched"])
+nomatch_aft = sum(1 for x in m_match_aft if not x["matched"])
+imp_cnt = sum(1 for r in sec25_dev_records if r["delta_matched_iou"] > 0.02)
+reg_cnt = sum(1 for r in sec25_dev_records if r["delta_matched_iou"] < -0.02)
+preserve95_bef = next((r["bef_matched_iou"] for r in sec25_dev_records if r["filename"].startswith("not_damaged_95_")), 0.0)
+preserve95_aft = next((r["aft_matched_iou"] for r in sec25_dev_records if r["filename"].startswith("not_damaged_95_")), 0.0)
+
+print("\\n--- STEP 6 FULL 128-DEV VALIDATION (SAME CANDIDATE GEN, UNCHANGED GRABCUT, MATCHED-EGG EVAL) ---")
+print(f"{'Evaluation Mode & Pipeline':<48} | {'Mean IoU':>8} | {'Mean Dice':>9} | {'Mean BF1':>8} | {'Improved':>8} | {'Regressed':>9} | {'NO_MATCH':>8}")
+print("-" * 116)
+print(
+    f"{'Matched-Egg Ref -> Existing Candidate Sel':<48} | "
+    f"{_avg(m_match_bef, 'iou'):>8.4f} | {_avg(m_match_bef, 'dice'):>9.4f} | {_avg(m_match_bef, 'bf1'):>8.4f} | "
+    f"{'--':>8} | {'--':>9} | {nomatch_bef:>8}"
+)
+print(
+    f"{'Matched-Egg Ref -> Improved Candidate Sel':<48} | "
+    f"{_avg(m_match_aft, 'iou'):>8.4f} | {_avg(m_match_aft, 'dice'):>9.4f} | {_avg(m_match_aft, 'bf1'):>8.4f} | "
+    f"{imp_cnt:>8} | {reg_cnt:>9} | {nomatch_aft:>8}"
+)
+print(
+    f"{'Full Corrected GT -> Existing Candidate Sel':<48} | "
+    f"{_avg(m_full_bef, 'iou'):>8.4f} | {_avg(m_full_bef, 'dice'):>9.4f} | {_avg(m_full_bef, 'bf1'):>8.4f} | "
+    f"{'--':>8} | {'--':>9} | {'--':>8}"
+)
+print(
+    f"{'Full Corrected GT -> Improved Candidate Sel':<48} | "
+    f"{_avg(m_full_aft, 'iou'):>8.4f} | {_avg(m_full_aft, 'dice'):>9.4f} | {_avg(m_full_aft, 'bf1'):>8.4f} | "
+    f"{sum(1 for r in sec25_dev_records if (r['aft_full_iou']-r['bef_full_iou'])>0.02):>8} | "
+    f"{sum(1 for r in sec25_dev_records if (r['aft_full_iou']-r['bef_full_iou'])<-0.02):>9} | {'--':>8}"
+)
+
+print("\\n--- ROOT-CAUSE SUMMARY (128 DEV IMAGES) ---")
+print(f"1. Reference Polarity Errors Fixed : {len(inv_dev_files)}/128 masks had inverted polarity (saved to {CORRECTED_GT_DIR}/).")
+print(f"2. Multi-Egg Reference Scenes      : {sum(1 for r in sec25_dev_records if r['n_gt_eggs'] >= 2)}/128 images contain >=2 SAM 2 egg components.")
+print(f"3. Candidate Selection Impact      : NO_MATCH dropped {nomatch_bef} -> {nomatch_aft} | Mean Matched IoU {_avg(m_match_bef, 'iou'):.4f} -> {_avg(m_match_aft, 'iou'):.4f} | Mean Dice {_avg(m_match_bef, 'dice'):.4f} -> {_avg(m_match_aft, 'dice'):.4f}.")
+print(f"4. Successful Case Preservation    : not_damaged_95 Matched IoU Before={preserve95_bef:.4f} -> After={preserve95_aft:.4f}.")
+"""))
+
+    # =========================================================================
+    # SECTION 26: TASK 3 — HELD-OUT EVALUATION ON THE 32 EVAL IMAGES
+    # =========================================================================
+    cells.append(md("""
+---
+## 26. Task 3: Evaluation & Qualitative Analysis on Held-Out Eval Split (32 Images)
 
 Now we run our **HSV (Trial B)**, **LAB (Trial D)**, **`HSV + LAB + GrabCut` (Trial G)**, **`HSV + Canny + GrabCut` (Trial H)**, **`CLAHE -> HSV -> GrabCut` (Trial I)**, **`Exp C` (`HSV -> CC -> Validation -> Seed Refinement -> GrabCut`, No CLAHE)**, and (if validated in Phase 1) **`LAB + Gray + Canny -> Validation -> Seed Gen -> GrabCut`** once on the **32 strictly held-out Evaluation (`eval`) images**, treating Task 1 **SAM 2** masks as Ground Truth.
 
@@ -5193,6 +5889,17 @@ if globals().get("LGC_GATE_PASSED", False):
         _mlgc_e = compute_seg_metrics(_p_lgc, _gt_e); _mlgc_e["bf1"] = compute_boundary_f1(_p_lgc, _gt_e, tol=3); _mlgc_e["area_ratio"] = float(np.sum(_p_lgc > 0)) / max(1, int(np.sum(_gt_e > 0)))
         eval_lgc_m.append(_mlgc_e)
     print(f"{'Sec 22: LAB+Gray+Canny+Val+GrabCut':<44} | {_avg(eval_lgc_m, 'iou'):>6.4f} | {_avg(eval_lgc_m, 'dice'):>6.4f} | {_avg(eval_lgc_m, 'precision'):>6.4f} | {_avg(eval_lgc_m, 'recall'):>6.4f} | {_avg(eval_lgc_m, 'bf1'):>6.4f} | {_ag85(eval_lgc_m):>8.1f}% | {_avg(eval_lgc_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_lgc):>6.1f} ms")
+if "run_existing_or_improved_with_same_grabcut" in globals():
+    eval_s25_m, eval_t_s25 = [], []
+    for _it_e in eval_items:
+        _rgb_e = cv2.cvtColor(cv2.imread(_it_e["image_path"]), cv2.COLOR_BGR2RGB)
+        _raw_ge = cv2.imread(_it_e["gt_mask_path"], cv2.IMREAD_GRAYSCALE)
+        _gt_e = verify_polarity_multi_evidence(_raw_ge, _rgb_e)["corrected_gt"]
+        _t0 = time.perf_counter(); _rs = run_existing_or_improved_with_same_grabcut(_rgb_e, improved=True); eval_t_s25.append((time.perf_counter() - _t0) * 1000.0)
+        _ms_e = match_prediction_to_reference_egg(_rs["final_mask"], _rs["selected_mask"], _gt_e)
+        _ms_e["area_ratio"] = float(np.sum(_rs["final_mask"] > 0)) / max(1, int(np.sum(_gt_e > 0)))
+        eval_s25_m.append(_ms_e)
+    print(f"{'Sec 25: Improved CandSel (Matched Egg)':<44} | {_avg(eval_s25_m, 'iou'):>6.4f} | {_avg(eval_s25_m, 'dice'):>6.4f} | {_avg(eval_s25_m, 'precision'):>6.4f} | {_avg(eval_s25_m, 'recall'):>6.4f} | {_avg(eval_s25_m, 'bf1'):>6.4f} | {_ag85(eval_s25_m):>8.1f}% | {_avg(eval_s25_m, 'area_ratio'):>9.3f} | {np.mean(eval_t_s25):>6.1f} ms")
 
 # Qualitative Visual Comparison vs. SAM 2 Across Classical Pipelines (Best, Median, Challenging Eval)
 sorted_eval = sorted(eval_records, key=lambda r: r["final_iou"], reverse=True)
@@ -5251,10 +5958,10 @@ plt.show()
 """))
 
     # =========================================================================
-    # SECTION 26 & 27: TASK 4 PREVIEW & SUMMARY
+    # SECTION 27 & 28: TASK 4 PREVIEW & SUMMARY
     # =========================================================================
     cells.append(md("""
-### 26. Task 4: Video Tracking Architecture Preview
+### 27. Task 4: Video Tracking Architecture Preview
 For Task 4, the assigned YouTube video (`https://www.youtube.com/watch?v=Y4JyV94y2_A`) showcases spinning raw and boiled eggs.
 SAM 2 natively includes `SAM2VideoPredictor` with temporal memory attention to propagate masks across spinning video frames.
 """))
@@ -5266,12 +5973,12 @@ print("Task 4 ready to track individual eggs across the spinning video sequence!
 """))
 
     cells.append(md("""
-### 27. Summary & Assignment Roadmap
+### 28. Summary & Assignment Roadmap
 1. **Task 1 Completed**: Ground truth binary masks generated across all 160 images with SAM 2 (`sam2.1_hiera_large.pt`) + comparative study with Grounded-SAM 2 & Live SAM 3.
 2. **Leakage-Free 80:20 Split**: Clustered near-duplicate and same-scene images via dihedral dHash + `8×8×8` RGB histograms into `141` independent groups (`128` Dev / `32` Eval).
-3. **Task 2 Completed (`HSV + LAB`, Boundary Refinement & Seed Selection)**:
+3. **Task 2 Completed (`HSV + LAB`, Boundary Refinement & Root-Cause Seed/Matching Fixes)**:
    - Kept **HSV** and **CIE LAB** as the two core approaches (archiving Random Walker variants to `archive/random_walker_experiments.py`).
-   - Audited the 10 worst Dev failures (Section 20), evaluated the 4-arm **HSV $\\to$ CC $\\to$ Candidate Validation $\\to$ Foreground Seed Refinement $\\to$ GrabCut** pipeline (Section 21), tested **LAB + Grayscale + Canny $\\to$ Validation $\\to$ Seed Gen $\\to$ GrabCut** (Section 22), fixed 4-label GrabCut seed placement (`134`, `147`, `121`, `95` in Section 23), and verified SAM 2 mask polarity & intended-egg alignment (Section 24).
+   - Audited the 10 worst Dev failures (Section 20), evaluated **HSV $\\to$ CC $\\to$ Candidate Validation $\\to$ Foreground Seed Refinement $\\to$ GrabCut** (Section 21), tested **LAB + Grayscale + Canny $\\to$ Validation $\\to$ Seed Gen $\\to$ GrabCut** (Section 22), audited/fixed 4-label GrabCut seed placement (Sections 23–24), and separated SAM 2 polarity verification, same-egg matching (`NO_MATCH`), and improved candidate selection across all 128 Dev images (Section 25).
 4. **Task 3 Completed**: Quantitative & qualitative evaluation on the `32` held-out Eval images against SAM 2 Ground Truth.
 5. **Task 4 Next**: Run multi-egg tracking on the spinning egg YouTube video.
 """))

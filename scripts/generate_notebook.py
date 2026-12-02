@@ -2174,7 +2174,7 @@ for item in tqdm(dev_items, desc="CLAHE -> HSV -> GrabCut (128 Dev Images)"):
 
     chg_dev_records.append({
         "filename": fname,
-        "hsv_iou": hsv_by_name[fname]["trial_b_iou"],
+        "hsv_iou": hsv_by_name[fname]["trial_b_iou"] if ("hsv_by_name" in globals() and fname in hsv_by_name) else round(float(compute_seg_metrics(segment_egg_hsv_refined(img_rgb)[0], gt_mask)["iou"]), 4),
         "clahe_hsv_iou": round(mi0["iou"], 4),
         "clahe_hsv_gc_iou": round(mi["iou"], 4),
         "clahe_hsv_gc_dice": round(mi["dice"], 4),
@@ -2190,25 +2190,28 @@ with open(chg_csv, "w", newline="") as f:
     writer.writeheader()
     writer.writerows(chg_dev_records)
 
-# Agreement stats vs SAM 2 across prior classical trials
-b_ag85, b_ar = _sam_agreement_stats([hsv_by_name[it["filename"]]["hsv_mask_path"] for it in dev_items], is_paths=True)
-d_ag85, d_ar = _sam_agreement_stats([lab_by_name[it["filename"]]["lab_mask_path"] for it in dev_items], is_paths=True)
-g_ag85 = 100.0 * float(np.mean([1.0 if m["iou"] >= 0.85 else 0.0 for m in trial_g_metrics]))
-h_ag85 = 100.0 * float(np.mean([1.0 if m["iou"] >= 0.85 else 0.0 for m in trial_h_metrics]))
+# Agreement stats vs SAM 2 across available classical trials
 i0_ag85 = 100.0 * float(np.mean([1.0 if m["iou"] >= 0.85 else 0.0 for m in trial_i0_metrics]))
 i_ag85 = 100.0 * float(np.mean([1.0 if m["iou"] >= 0.85 else 0.0 for m in trial_i_metrics]))
-
-g_ar = float(np.mean([float(np.sum(cv2.imread(r["mask_path"], cv2.IMREAD_GRAYSCALE) > 0)) / max(1, int(np.sum(cv2.imread(summary_map[r["filename"]]["mask_path"], cv2.IMREAD_GRAYSCALE) > 0))) for r in boundary_dev_records]))
-h_ar = float(np.mean([float(np.sum(cv2.imread(r["mask_path"], cv2.IMREAD_GRAYSCALE) > 0)) / max(1, int(np.sum(cv2.imread(summary_map[r["filename"]]["mask_path"], cv2.IMREAD_GRAYSCALE) > 0))) for r in hc_dev_records]))
 
 print("\\n--- DEV COMPARISON vs. SAM 2 GROUND TRUTH (128 DEV IMAGES) ---")
 print(f"{'Method':<44} | {'IoU':>6} | {'Dice':>6} | {'Prec':>6} | {'Rec':>6} | {'BF1':>6} | {'IoU>=0.85':>9} | {'Area/SAM2':>9}")
 print("-" * 114)
 print(f"{'SAM 2 (sam2.1_hiera_large.pt - GT Ref)':<44} | {1.0000:>6.4f} | {1.0000:>6.4f} | {1.0000:>6.4f} | {1.0000:>6.4f} | {1.0000:>6.4f} | {'100.0%':>9} | {1.0000:>9.3f}")
-print(f"{'Trial B: HSV Refined + Shape Prior':<44} | {_avg(trial_b_metrics, 'iou'):>6.4f} | {_avg(trial_b_metrics, 'dice'):>6.4f} | {_avg(trial_b_metrics, 'precision'):>6.4f} | {_avg(trial_b_metrics, 'recall'):>6.4f} | {np.mean(hsv_b_bf1):>6.4f} | {b_ag85:>8.1f}% | {b_ar:>9.3f}")
-print(f"{'Trial D: LAB CLAHE + Otsu + Shape Prior':<44} | {_avg(trial_d_metrics, 'iou'):>6.4f} | {_avg(trial_d_metrics, 'dice'):>6.4f} | {_avg(trial_d_metrics, 'precision'):>6.4f} | {_avg(trial_d_metrics, 'recall'):>6.4f} | {np.mean(lab_d_bf1):>6.4f} | {d_ag85:>8.1f}% | {d_ar:>9.3f}")
-print(f"{'Trial G: HSV+LAB + GrabCut + Smooth':<44} | {_avg(trial_g_metrics, 'iou'):>6.4f} | {_avg(trial_g_metrics, 'dice'):>6.4f} | {_avg(trial_g_metrics, 'precision'):>6.4f} | {_avg(trial_g_metrics, 'recall'):>6.4f} | {_avg(trial_g_metrics, 'bf1'):>6.4f} | {g_ag85:>8.1f}% | {g_ar:>9.3f}")
-print(f"{'Trial H: HSV + Canny Edges + GrabCut':<44} | {_avg(trial_h_metrics, 'iou'):>6.4f} | {_avg(trial_h_metrics, 'dice'):>6.4f} | {_avg(trial_h_metrics, 'precision'):>6.4f} | {_avg(trial_h_metrics, 'recall'):>6.4f} | {_avg(trial_h_metrics, 'bf1'):>6.4f} | {h_ag85:>8.1f}% | {h_ar:>9.3f}")
+if "trial_b_metrics" in globals() and "hsv_by_name" in globals() and "hsv_b_bf1" in globals():
+    b_ag85, b_ar = _sam_agreement_stats([hsv_by_name[it["filename"]]["hsv_mask_path"] for it in dev_items], is_paths=True)
+    print(f"{'Trial B: HSV Refined + Shape Prior':<44} | {_avg(trial_b_metrics, 'iou'):>6.4f} | {_avg(trial_b_metrics, 'dice'):>6.4f} | {_avg(trial_b_metrics, 'precision'):>6.4f} | {_avg(trial_b_metrics, 'recall'):>6.4f} | {np.mean(hsv_b_bf1):>6.4f} | {b_ag85:>8.1f}% | {b_ar:>9.3f}")
+if "trial_d_metrics" in globals() and "lab_by_name" in globals() and "lab_d_bf1" in globals():
+    d_ag85, d_ar = _sam_agreement_stats([lab_by_name[it["filename"]]["lab_mask_path"] for it in dev_items], is_paths=True)
+    print(f"{'Trial D: LAB CLAHE + Otsu + Shape Prior':<44} | {_avg(trial_d_metrics, 'iou'):>6.4f} | {_avg(trial_d_metrics, 'dice'):>6.4f} | {_avg(trial_d_metrics, 'precision'):>6.4f} | {_avg(trial_d_metrics, 'recall'):>6.4f} | {np.mean(lab_d_bf1):>6.4f} | {d_ag85:>8.1f}% | {d_ar:>9.3f}")
+if "trial_g_metrics" in globals() and "boundary_dev_records" in globals():
+    g_ag85 = 100.0 * float(np.mean([1.0 if m["iou"] >= 0.85 else 0.0 for m in trial_g_metrics]))
+    g_ar = float(np.mean([float(np.sum(cv2.imread(r["mask_path"], cv2.IMREAD_GRAYSCALE) > 0)) / max(1, int(np.sum(cv2.imread(summary_map[r["filename"]]["mask_path"], cv2.IMREAD_GRAYSCALE) > 0))) for r in boundary_dev_records]))
+    print(f"{'Trial G: HSV+LAB + GrabCut + Smooth':<44} | {_avg(trial_g_metrics, 'iou'):>6.4f} | {_avg(trial_g_metrics, 'dice'):>6.4f} | {_avg(trial_g_metrics, 'precision'):>6.4f} | {_avg(trial_g_metrics, 'recall'):>6.4f} | {_avg(trial_g_metrics, 'bf1'):>6.4f} | {g_ag85:>8.1f}% | {g_ar:>9.3f}")
+if "trial_h_metrics" in globals() and "hc_dev_records" in globals():
+    h_ag85 = 100.0 * float(np.mean([1.0 if m["iou"] >= 0.85 else 0.0 for m in trial_h_metrics]))
+    h_ar = float(np.mean([float(np.sum(cv2.imread(r["mask_path"], cv2.IMREAD_GRAYSCALE) > 0)) / max(1, int(np.sum(cv2.imread(summary_map[r["filename"]]["mask_path"], cv2.IMREAD_GRAYSCALE) > 0))) for r in hc_dev_records]))
+    print(f"{'Trial H: HSV + Canny Edges + GrabCut':<44} | {_avg(trial_h_metrics, 'iou'):>6.4f} | {_avg(trial_h_metrics, 'dice'):>6.4f} | {_avg(trial_h_metrics, 'precision'):>6.4f} | {_avg(trial_h_metrics, 'recall'):>6.4f} | {_avg(trial_h_metrics, 'bf1'):>6.4f} | {h_ag85:>8.1f}% | {h_ar:>9.3f}")
 print(f"{'Stage I0: CLAHE -> HSV (Intermediate)':<44} | {_avg(trial_i0_metrics, 'iou'):>6.4f} | {_avg(trial_i0_metrics, 'dice'):>6.4f} | {_avg(trial_i0_metrics, 'precision'):>6.4f} | {_avg(trial_i0_metrics, 'recall'):>6.4f} | {_avg(trial_i0_metrics, 'bf1'):>6.4f} | {i0_ag85:>8.1f}% | {_avg(trial_i0_metrics, 'area_ratio'):>9.3f}")
 print(f"{'Trial I: CLAHE -> HSV -> GrabCut':<44} | {_avg(trial_i_metrics, 'iou'):>6.4f} | {_avg(trial_i_metrics, 'dice'):>6.4f} | {_avg(trial_i_metrics, 'precision'):>6.4f} | {_avg(trial_i_metrics, 'recall'):>6.4f} | {_avg(trial_i_metrics, 'bf1'):>6.4f} | {i_ag85:>8.1f}% | {_avg(trial_i_metrics, 'area_ratio'):>9.3f}")
 print(f"Mean CPU Latency for CLAHE -> HSV -> GrabCut: {np.mean(trial_i_times_ms):.1f} ms/image")
@@ -2216,6 +2219,15 @@ print(f"Mean CPU Latency for CLAHE -> HSV -> GrabCut: {np.mean(trial_i_times_ms)
 
     cells.append(code("""
 # Visualize every stage of CLAHE -> HSV -> GrabCut + Direct Comparison vs SAM 2 (128 Dev Split)
+if "_colorize_gc_trimap" not in globals():
+    def _colorize_gc_trimap(gc_trimap):
+        vis = np.zeros((*gc_trimap.shape, 3), dtype=np.uint8)
+        vis[gc_trimap == cv2.GC_BGD] = [40, 20, 20]
+        vis[gc_trimap == cv2.GC_PR_BGD] = [245, 175, 45]
+        vis[gc_trimap == cv2.GC_PR_FGD] = [110, 200, 140]
+        vis[gc_trimap == cv2.GC_FGD] = [0, 255, 80]
+        return vis
+
 sorted_chg = sorted(chg_dev_records, key=lambda r: r["clahe_hsv_gc_iou"], reverse=True)
 gain_chg = max(chg_dev_records, key=lambda r: r["clahe_hsv_gc_iou"] - r["hsv_iou"])
 picks_chg = [sorted_chg[0], sorted_chg[len(sorted_chg) // 2], gain_chg]
@@ -2305,6 +2317,11 @@ For each of the 10 failure cases, we measure **exact image-level signals** to is
 # ============================================================================
 import os, csv, cv2, numpy as np, matplotlib.pyplot as plt
 from collections import Counter
+try:
+    from tqdm.auto import tqdm
+except Exception:
+    def tqdm(x, **kwargs):
+        return x
 
 CLAHE_HSV_GC_DIR = globals().get("CLAHE_HSV_GC_DIR", "clahe_hsv_grabcut_results")
 os.makedirs(CLAHE_HSV_GC_DIR, exist_ok=True)
@@ -2317,6 +2334,162 @@ def _load_csv_lookup(csv_path):
         for row in csv.DictReader(f):
             out[row["filename"]] = row
     return out
+
+def _avg(lst, key):
+    return float(np.mean([x[key] for x in lst])) if lst else 0.0
+
+if "compute_seg_metrics" not in globals():
+    def compute_seg_metrics(pred_mask, gt_mask):
+        pred = pred_mask > 0
+        gt = gt_mask > 0
+        tp = int(np.sum(np.logical_and(pred, gt)))
+        fp = int(np.sum(np.logical_and(pred, ~gt)))
+        fn = int(np.sum(np.logical_and(~pred, gt)))
+        iou = tp / (tp + fp + fn) if (tp + fp + fn) > 0 else 0.0
+        dice = (2.0 * tp) / (2.0 * tp + fp + fn) if (2.0 * tp + fp + fn) > 0 else 0.0
+        precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+        recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+        return {"iou": iou, "dice": dice, "precision": precision, "recall": recall}
+
+if "create_egg_overlay" not in globals():
+    def create_egg_overlay(image_rgb, binary_mask, color=(255, 0, 0), alpha=0.45):
+        vis = image_rgb.copy()
+        fg = binary_mask > 0
+        if np.any(fg):
+            col = np.array(color, dtype=np.float32)
+            vis[fg] = np.clip(image_rgb[fg].astype(np.float32) * (1.0 - alpha) + col * alpha, 0, 255).astype(np.uint8)
+        return vis
+
+if "_extract_boundary" not in globals():
+    def _extract_boundary(binary_mask):
+        m = (binary_mask > 0).astype(np.uint8) * 255
+        k = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+        return (m - cv2.erode(m, k)) > 0
+
+if "compute_boundary_f1" not in globals():
+    def compute_boundary_f1(pred_mask, gt_mask, tol=3):
+        pb = _extract_boundary(pred_mask)
+        gb = _extract_boundary(gt_mask)
+        if not np.any(pb) and not np.any(gb):
+            return 1.0
+        if not np.any(pb) or not np.any(gb):
+            return 0.0
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * tol + 1, 2 * tol + 1))
+        gb_dil = cv2.dilate(gb.astype(np.uint8), k) > 0
+        pb_dil = cv2.dilate(pb.astype(np.uint8), k) > 0
+        b_prec = float(np.sum(pb & gb_dil)) / float(np.sum(pb))
+        b_rec = float(np.sum(gb & pb_dil)) / float(np.sum(gb))
+        return (2.0 * b_prec * b_rec) / (b_prec + b_rec) if (b_prec + b_rec) > 0 else 0.0
+
+if "create_boundary_error_map" not in globals():
+    def create_boundary_error_map(image_rgb, pred_mask, gt_mask, alpha=0.50):
+        p, g = pred_mask > 0, gt_mask > 0
+        vis = image_rgb.copy()
+        for region, col in [(p & g, np.array([0, 210, 90])), (p & (~g), np.array([255, 50, 50])), ((~p) & g, np.array([50, 120, 255]))]:
+            if np.any(region):
+                vis[region] = np.clip(image_rgb[region] * (1.0 - alpha) + col * alpha, 0, 255).astype(np.uint8)
+        return vis
+
+if "_select_egg_contour_lab" not in globals():
+    def _select_egg_contour_lab(clean_mask, shape_hw):
+        h_img, w_img = shape_hw
+        total_px = h_img * w_img
+        contours, _ = cv2.findContours(clean_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        out_mask = np.zeros((h_img, w_img), dtype=np.uint8)
+        if not contours:
+            return out_mask
+        best_cnt, best_score = None, -1.0
+        for cnt in contours:
+            area = cv2.contourArea(cnt)
+            area_frac = area / total_px
+            if area_frac < 0.015 or area_frac > 0.92:
+                continue
+            perim = cv2.arcLength(cnt, True)
+            if perim == 0:
+                continue
+            circularity = 4.0 * np.pi * (area / (perim ** 2))
+            hull_area = cv2.contourArea(cv2.convexHull(cnt))
+            solidity = area / hull_area if hull_area > 0 else 0.0
+            M = cv2.moments(cnt)
+            cx, cy = (M["m10"] / M["m00"], M["m01"] / M["m00"]) if M["m00"] > 0 else (w_img / 2.0, h_img / 2.0)
+            center_dist = np.sqrt(((cx - w_img / 2.0) ** 2 + (cy - h_img / 2.0) ** 2)) / np.sqrt((w_img / 2.0) ** 2 + (h_img / 2.0) ** 2)
+            centrality = max(0.1, 1.0 - 0.5 * center_dist)
+            score = (solidity ** 1.5) * min(1.0, circularity / 0.75) * centrality * min(1.0, area_frac / 0.10)
+            if score > best_score:
+                best_score, best_cnt = score, cnt
+        if best_cnt is None:
+            best_cnt = max(contours, key=cv2.contourArea)
+        if cv2.contourArea(best_cnt) > 500:
+            cv2.drawContours(out_mask, [best_cnt], -1, 255, thickness=-1)
+        return out_mask
+
+if "_fill_internal_holes" not in globals():
+    def _fill_internal_holes(binary_mask):
+        h, w = binary_mask.shape
+        padded = cv2.copyMakeBorder(binary_mask.copy(), 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+        mask_ff = np.zeros((h + 4, w + 4), dtype=np.uint8)
+        cv2.floodFill(padded, mask_ff, (0, 0), 255)
+        inv_flood = cv2.bitwise_not(padded[1:-1, 1:-1])
+        return cv2.bitwise_or(binary_mask, inv_flood)
+
+if "segment_egg_hsv_refined" not in globals():
+    def segment_egg_hsv_refined(image_rgb):
+        blurred = cv2.GaussianBlur(image_rgb, (5, 5), 0)
+        hsv = cv2.cvtColor(blurred, cv2.COLOR_RGB2HSV)
+        mask_neutral = cv2.inRange(hsv, np.array([0, 0, 115], dtype=np.uint8), np.array([179, 65, 255], dtype=np.uint8))
+        mask_warm_low = cv2.inRange(hsv, np.array([0, 0, 100], dtype=np.uint8), np.array([26, 95, 255], dtype=np.uint8))
+        mask_warm_high = cv2.inRange(hsv, np.array([165, 0, 100], dtype=np.uint8), np.array([179, 95, 255], dtype=np.uint8))
+        hsv_mask = cv2.bitwise_or(mask_neutral, cv2.bitwise_or(mask_warm_low, mask_warm_high))
+        clean = cv2.morphologyEx(hsv_mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+        clean = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+        return _select_egg_contour_lab(clean, image_rgb.shape[:2]), hsv
+
+if "apply_clahe_rgb" not in globals():
+    def apply_clahe_rgb(image_rgb, clip_limit=2.0, tile_grid=(8, 8)):
+        blurred = cv2.GaussianBlur(image_rgb, (5, 5), 0)
+        L_chan, a_chan, b_chan = cv2.split(cv2.cvtColor(blurred, cv2.COLOR_RGB2LAB))
+        L_eq = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=tile_grid).apply(L_chan)
+        return cv2.cvtColor(cv2.merge([L_eq, a_chan, b_chan]), cv2.COLOR_LAB2RGB)
+
+if "build_clahe_hsv_grabcut_mask" not in globals():
+    def build_clahe_hsv_grabcut_mask(clahe_hsv_mask):
+        h_img, w_img = clahe_hsv_mask.shape
+        gc_mask = np.full((h_img, w_img), cv2.GC_BGD, dtype=np.uint8)
+        halo = cv2.dilate(clahe_hsv_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)))
+        inner_eroded = cv2.erode(clahe_hsv_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+        rim_band = cv2.bitwise_and(clahe_hsv_mask, cv2.bitwise_not(inner_eroded))
+        gc_mask[halo > 0] = cv2.GC_PR_BGD
+        gc_mask[clahe_hsv_mask > 0] = cv2.GC_PR_FGD
+        gc_mask[rim_band > 0] = cv2.GC_PR_BGD
+        fg_core = cv2.erode(clahe_hsv_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13)))
+        if np.sum(fg_core > 0) < 200 and np.sum(clahe_hsv_mask > 0) > 0:
+            dist = cv2.distanceTransform((clahe_hsv_mask > 0).astype(np.uint8), cv2.DIST_L2, 5)
+            fg_core = (dist >= 0.45 * float(dist.max())).astype(np.uint8) * 255
+        gc_mask[fg_core > 0] = cv2.GC_FGD
+        return gc_mask
+
+if "segment_egg_clahe_hsv_grabcut" not in globals():
+    def segment_egg_clahe_hsv_grabcut(image_rgb):
+        h_img, w_img = image_rgb.shape[:2]
+        clahe_rgb = apply_clahe_rgb(image_rgb, clip_limit=2.0, tile_grid=(8, 8))
+        clahe_hsv_mask, _ = segment_egg_hsv_refined(clahe_rgb)
+        gc_init_mask = build_clahe_hsv_grabcut_mask(clahe_hsv_mask)
+        gc_trimap_vis = gc_init_mask.copy()
+        if not np.any((gc_init_mask == cv2.GC_FGD) | (gc_init_mask == cv2.GC_PR_FGD)) or not np.any((gc_init_mask == cv2.GC_BGD) | (gc_init_mask == cv2.GC_PR_BGD)):
+            return _select_egg_contour_lab(_fill_internal_holes(clahe_hsv_mask), (h_img, w_img)), clahe_rgb, clahe_hsv_mask, gc_trimap_vis
+        bgd_model, fgd_model = np.zeros((1, 65), np.float64), np.zeros((1, 65), np.float64)
+        clahe_bgr = cv2.cvtColor(clahe_rgb, cv2.COLOR_RGB2BGR)
+        try:
+            cv2.grabCut(clahe_bgr, gc_init_mask, None, bgd_model, fgd_model, 5, cv2.GC_INIT_WITH_MASK)
+            raw_gc = np.where((gc_init_mask == cv2.GC_FGD) | (gc_init_mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
+        except Exception:
+            raw_gc = clahe_hsv_mask
+        out_mask = _select_egg_contour_lab(_fill_internal_holes(raw_gc), (h_img, w_img))
+        if np.sum(out_mask > 0) > 0:
+            out_mask = cv2.morphologyEx(out_mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+            blurred = cv2.GaussianBlur(out_mask.astype(np.float32), (7, 7), 1.5)
+            out_mask = np.where(blurred >= 127.5, 255, 0).astype(np.uint8)
+        return out_mask, clahe_rgb, clahe_hsv_mask, gc_trimap_vis
 
 if "_colorize_gc_trimap" not in globals():
     def _colorize_gc_trimap(gc_trimap):
@@ -2336,6 +2509,28 @@ if "_draw_sam_vs_pred_contours" not in globals():
         cv2.drawContours(vis, pred_cnts, -1, (255, 60, 60), 2)
         return vis
 
+# Recover `summary_map` & `dev_items` automatically from disk if this cell runs after a restart/skip
+OUTPUT_DIR = globals().get("OUTPUT_DIR", "sam2_results")
+_sum_csv = os.path.join(OUTPUT_DIR, "sam2_segmentation_summary.csv")
+_spl_csv = os.path.join(OUTPUT_DIR, "dataset_splits_leakage_free.csv")
+if "summary_map" not in globals() and os.path.exists(_sum_csv):
+    with open(_sum_csv, "r") as _f:
+        summary_map = {r["filename"]: r for r in csv.DictReader(_f)}
+if "dev_items" not in globals() and os.path.exists(_spl_csv) and "summary_map" in globals():
+    with open(_spl_csv, "r") as _f:
+        _split_rows = list(csv.DictReader(_f))
+    dev_items = [
+        {
+            "filename": r["filename"],
+            "split": r["split"],
+            "scene_group_id": r.get("scene_group_id", ""),
+            "image_path": summary_map.get(r["filename"], {}).get("image_path", ""),
+            "gt_mask_path": r["mask_path"],
+        }
+        for r in _split_rows if r["split"] == "dev"
+    ]
+    print(f"Recovered {len(dev_items)} Dev items from {_spl_csv}")
+
 if "hsv_by_name" not in globals():
     if "hsv_records" in globals():
         hsv_by_name = {r["filename"]: r for r in hsv_records}
@@ -2353,8 +2548,8 @@ if "chg_dev_records" not in globals():
                         _row[_k] = float(_row[_k])
                 chg_dev_records.append(_row)
         print(f"Loaded {len(chg_dev_records)} Dev records from {_chg_csv_path}")
-    elif "dev_items" in globals() and "segment_egg_clahe_hsv_grabcut" in globals():
-        print("`chg_dev_records` not in memory; evaluating Section 19 CLAHE -> HSV -> GrabCut on 128 Dev images now...")
+    elif "dev_items" in globals() and len(dev_items) > 0:
+        print(f"`chg_dev_records` not in memory; evaluating CLAHE -> HSV -> GrabCut on {len(dev_items)} Dev images now...")
         chg_dev_records = []
         for _item in tqdm(dev_items, desc="Evaluating 128 Dev Images for Failure Analysis"):
             _fn = _item["filename"]
@@ -2375,7 +2570,13 @@ if "chg_dev_records" not in globals():
                 "area_ratio_vs_sam2": round(float(np.sum(_pi > 0)) / max(1, int(np.sum(_gt > 0))), 4),
             })
     else:
-        raise RuntimeError("Section 19 / Dev split data not loaded in this kernel. Please run earlier notebook cells (Setup, Split, Sections 13-19) first.")
+        raise RuntimeError(
+            f"Cannot locate Dev split/SAM 2 GT masks yet "
+            f"(dev_items_in_globals={'dev_items' in globals()}, "
+            f"summary_exists={os.path.exists(_sum_csv)}, splits_exists={os.path.exists(_spl_csv)}, "
+            f"chg_csv_exists={os.path.exists(_chg_csv_path)}). "
+            f"Please run Sections 1-12 (Task 1 SAM 2 GT generation + Split) first via 'Run Before'."
+        )
 
 worst10_recs = sorted(chg_dev_records, key=lambda r: float(r["clahe_hsv_gc_iou"]))[:10]
 lab_lookup = {r["filename"]: r for r in lab_records} if "lab_records" in globals() else _load_csv_lookup("lab_results/lab_dev_metrics.csv")
